@@ -7,7 +7,7 @@
  */
 
 import { apiFetch } from './auth';
-import type { DialoguePacking, GamingDevice, LayoutType, TargetAspectRatio } from '../types';
+import type { DialoguePacking, GamingDevice, LayoutType, TargetAspectRatio, ToneMode } from '../types';
 
 export type AutopilotStage = 'pending' | 'script' | 'clips' | 'compose' | 'done' | 'failed';
 
@@ -23,11 +23,18 @@ export type AutopilotStatus =
 export interface AutopilotConfig {
   maxBatch: number;
   maxClipsPerJob: number;
+  maxClipSeconds?: number;
   uploadMaxBytes: number;
   allowedGameplayTypes: string[];
   imageUploadMaxBytes?: number;
   allowedImageTypes?: string[];
   veoSafetyNet: boolean;
+  toneModes?: ToneMode[];
+  models?: {
+    script: string;
+    avatar: string;
+    video: string;
+  };
 }
 
 export interface AutopilotVariantView {
@@ -66,6 +73,7 @@ export interface AutopilotJobView {
   gameTitle: string;
   layoutType: string | null;
   targetRatio: string | null;
+  toneMode?: ToneMode;
   awaitingApproval: boolean;
   /** Total videos in the batch: variants per recording × recordings. */
   variantCount: number;
@@ -107,6 +115,7 @@ export interface AutopilotSubmitSpec {
   callToAction?: string;
   gamingDevice?: GamingDevice;
   dialoguePacing?: DialoguePacking;
+  toneMode?: ToneMode;
   extraInstructions?: string;
   targetRatio: TargetAspectRatio;
   layoutType: LayoutType;

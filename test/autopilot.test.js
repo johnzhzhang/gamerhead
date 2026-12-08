@@ -254,7 +254,16 @@ test('a very long name is truncated rather than emitted whole', () => {
 
 // ── script length follows the gameplay ───────────────────────────────────────
 
-import { scriptTargetSeconds, fitSegmentsToTotal } from '../lib/autopilot.js';
+import {
+    scriptTargetSeconds,
+    fitSegmentsToTotal,
+    planShotDurations,
+    buildShotPlan,
+    estimateWordSyllables,
+    estimateSyllables,
+    speechBudgetFor,
+    checkDialogueFit,
+} from '../lib/autopilot.js';
 
 const shots = (...d) => d.map((duration, i) => ({
     id: i + 1, startTime: '0:00', endTime: '0:00', duration, prompt: 'p',
@@ -303,4 +312,87 @@ test('times are rewritten to match the new lengths', () => {
 test('a script that already fits is returned as is', () => {
     const out = fitSegmentsToTotal(shots(8, 8, 8, 6), 30);
     assert.deepStrictEqual(out.map((s) => s.duration), [8, 8, 8, 6]);
+});
+
+// ── Omni 1.2 shot planning (short 15s AND long 30s / 45s / 60s / 90s+) ───────
+
+test('planShotDurations produces 1 continuous shot for <=15s and balanced windows for 30s-120s+', () => {
+    assert.deepStrictEqual(planShotDurations(14.613), [14], '14.6s → single 14s shot (no cuts)');
+    assert.deepStrictEqual(planShotDurations(15.03), [15], '15.0s → single 15s shot');
+    assert.deepStrictEqual(planShotDurations(16.0), [15], '16s snaps to 15s instead of adding a 2nd clip for 1s');
+    assert.deepStrictEqual(planShotDurations(20.0), [10, 10], '20s → two balanced 10s shots');
+    assert.deepStrictEqual(planShotDurations(25.0), [13, 12], '25s → 13+12');
+    assert.deepStrictEqual(planShotDurations(30.0), [15, 15], '30s → two 15s shots');
+    assert.deepStrictEqual(planShotDurations(31.381), [15, 15], '31.4s snaps to 15+15 without a tiny tail shot');
+    assert.deepStrictEqual(planShotDurations(45.0), [15, 15, 15], '45s → three 15s shots');
+    assert.deepStrictEqual(planShotDurations(60.0), [15, 15, 15, 15], '60s → four 15s shots');
+    assert.deepStrictEqual(planShotDurations(90.0), [15, 15, 15, 15, 15, 15], '90s → six 15s shots');
+    assert.deepStrictEqual(planShotDurations(120.0), [15, 15, 15, 15, 15, 15, 15, 15], '120s → eight 15s shots');
+    assert.deepStrictEqual(planShotDurations(4.0), [4], '4s → single 4s shot');
+    assert.strictEqual(planShotDurations(0), null);
+});
+
+test('planShotDurations supports legacy Veo 4/6/8s step=2 mode without tiny stubs', () => {
+    assert.deepStrictEqual(planShotDurations(14.6, { maxShot: 8, minShot: 4, step: 2 }), [8, 6]);
+    assert.deepStrictEqual(planShotDurations(30.0, { maxShot: 8, minShot: 4, step: 2 }), [8, 8, 8, 6]);
+    assert.deepStrictEqual(planShotDurations(16.0, { maxShot: 8, minShot: 4, step: 2 }), [8, 8]);
+});
+
+test('buildShotPlan builds contiguous timestamps and budgets for multi-shot long videos', () => {
+    const plan = buildShotPlan([15, 15, 15], 'Normal');
+    assert.deepStrictEqual(
+        plan.map((s) => [s.id, s.startTime, s.endTime, s.duration]),
+        [
+            [1, '0:00', '0:15', 15],
+            [2, '0:15', '0:30', 15],
+            [3, '0:30', '0:45', 15],
+        ],
+    );
+    assert.ok(plan.every((s) => s.budget.maxWords >= 25 && s.budget.maxWords <= 34));
+});
+
+test('fitSegmentsToTotal supports Omni 1.2 continuous 3..15s step=1 fitting', () => {
+    const segs = [
+        { id: 1, startTime: '0:00', endTime: '0:10', duration: 10, prompt: 'a', dialogue: 'First beat' },
+        { id: 2, startTime: '0:10', endTime: '0:20', duration: 10, prompt: 'b', dialogue: 'Second beat CTA' },
+    ];
+    const stretched = fitSegmentsToTotal(segs, 30, { minShot: 3, maxShot: 15, step: 1 });
+    assert.deepStrictEqual(stretched.map((s) => s.duration), [15, 15]);
+    assert.deepStrictEqual(stretched.map((s) => [s.startTime, s.endTime]), [['0:00', '0:15'], ['0:15', '0:30']]);
+});
+
+// ── syllable & speech budget gate (anti-cutoff) ──────────────────────────────
+
+test('syllable estimation flags dense multi-syllable lines from real cutoff incidents', () => {
+    assert.ok(estimateWordSyllables('combination') >= 4);
+    assert.ok(estimateWordSyllables('ingredients') >= 3);
+    assert.strictEqual(estimateWordSyllables('cat'), 1);
+
+    // Real 4-second shots that were cut off mid-word ("cook rec-", "coastal town-")
+    // in the uploaded production recording.
+    const denseFourSec = [
+        { id: 1, duration: 4, dialogue: 'Forget everything else, merge fresh ingredients to cook recipes fast.' },
+        { id: 2, duration: 4, dialogue: 'Rebuild this charming coastal town one satisfying order at a time.' },
+    ];
+    const check = checkDialogueFit(denseFourSec, 'Normal');
+    assert.strictEqual(check.ok, false, 'dense 4s lines must be flagged before clip render');
+    assert.strictEqual(check.violations.length, 2);
+
+    // Properly tightened lines (plus vocal tags that must NOT count toward speech).
+    const safeLines = [
+        { id: 1, duration: 4, dialogue: '[Warm, calm] Merge fresh food and cook fast.' },
+        { id: 2, duration: 14, dialogue: '[Empathetic, worried] Look at them freezing in the snow. Merge warm meals, fix the diner, and help them rebuild today.' },
+    ];
+    const okCheck = checkDialogueFit(safeLines, 'Normal');
+    assert.strictEqual(okCheck.ok, true, `expected safe lines to pass, got: ${JSON.stringify(okCheck.violations)}`);
+});
+
+test('checkDialogueFit handles CJK character budgets cleanly', () => {
+    const budget = speechBudgetFor(6, 'Normal');
+    const ok = checkDialogueFit([{ id: 1, duration: 6, dialogue: '快帮他们渡过难关，马上下载免费玩。' }], 'Normal');
+    assert.strictEqual(ok.ok, true);
+    const over = checkDialogueFit([{ id: 1, duration: 6, dialogue: '这是一个非常长而且绝对会在六秒镜头结束前被无情截断的中文配音测试台词请立刻缩短它' }], 'Normal');
+    assert.strictEqual(over.ok, false);
+    assert.ok(estimateSyllables('测试台词') === 4);
+    assert.ok(budget.maxCjkChars > 10);
 });

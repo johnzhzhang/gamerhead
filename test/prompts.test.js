@@ -1,0 +1,184 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+    TONE_MODES,
+    SCENE_MOODS,
+    SERIOUS_MOODS,
+    buildAvatarPrompt,
+    sanitizeActionPrompt,
+    buildAutopilotScriptPrompt,
+    buildTightenDialoguePrompt,
+    isSeriousMood,
+    buildClipVideoPrompt,
+} from '../lib/prompts.js';
+import { buildShotPlan } from '../lib/autopilot.js';
+
+// ── avatar prompt ────────────────────────────────────────────────────────────
+
+test('buildAvatarPrompt enforces phone-back-only for mobile devices and bans UI', () => {
+    const p = buildAvatarPrompt({
+        userPrompt: 'A friendly woman in an orange sweater on a couch',
+        gamingDevice: 'Mobile (Vertical)',
+    });
+    assert.match(p, /ONLY the plain back of the phone is visible/i);
+    assert.match(p, /visible phone screen/i);
+    assert.match(p, /download buttons/i);
+    assert.match(p, /URLs/i);
+    assert.match(p, /emotionally neutral/i);
+});
+
+test('buildAvatarPrompt respects explicit user smile request without overriding', () => {
+    const p = buildAvatarPrompt({
+        userPrompt: 'A streamer with a big smile laughing at the camera',
+        gamingDevice: 'PC',
+    });
+    assert.doesNotMatch(p, /emotionally neutral/i);
+    assert.match(p, /Match the expression described by the user/i);
+});
+
+test('buildAvatarPrompt adds chroma-key green screen and stronger retry emphasis', () => {
+    const first = buildAvatarPrompt({
+        userPrompt: 'A gamer wearing headphones',
+        gamingDevice: 'PC',
+        removeBackground: true,
+        retryAttempt: 0,
+    });
+    const retry = buildAvatarPrompt({
+        userPrompt: 'A gamer wearing headphones',
+        gamingDevice: 'PC',
+        removeBackground: true,
+        retryAttempt: 1,
+    });
+    assert.match(first, /#00FF00/);
+    assert.doesNotMatch(first, /RETRY EMPHASIS/);
+    assert.match(retry, /RETRY EMPHASIS/);
+});
+
+// ── action sanitizer ─────────────────────────────────────────────────────────
+
+test('sanitizeActionPrompt removes phone-screen flips, pointing down at links, and URLs', () => {
+    const s1 = sanitizeActionPrompt(
+        'Streamer holds up the phone screen toward the camera showing the gameplay and points down at the download button.',
+        'Mobile (Vertical)',
+    );
+    assert.doesNotMatch(s1, /holds up the phone screen/i);
+    assert.doesNotMatch(s1, /points down/i);
+    assert.doesNotMatch(s1, /download button/i);
+
+    const s2 = sanitizeActionPrompt(
+        'Points below at https://twitter.com/Harber popup card to click the link.',
+        'PC',
+    );
+    assert.doesNotMatch(s2, /https?:\/\//i);
+    assert.doesNotMatch(s2, /points below/i);
+    assert.doesNotMatch(s2, /popup card/i);
+});
+
+test('sanitizeActionPrompt removes accidental device references in hands-free mode', () => {
+    const s = sanitizeActionPrompt(
+        'Streamer is gripping the phone tightly while leaning forward.',
+        'Hands-free (No device)',
+    );
+    assert.doesNotMatch(s, /\bphone\b/i);
+    assert.match(s, /empty hands/i);
+});
+
+// ── script & tighten prompts ─────────────────────────────────────────────────
+
+test('buildAutopilotScriptPrompt encodes exact shot schedule, budgets, and mood rules', () => {
+    const plan = buildShotPlan([15, 15], 'Normal');
+    const prompt = buildAutopilotScriptPrompt({
+        brief: {
+            gameTitle: 'Gossip Harbor',
+            gameUrl: 'https://example.com/gossip',
+            callToAction: 'Download free now',
+            gameplayGcsUri: 'gs://b/g.mp4',
+            searchGrounding: true,
+        },
+        spec: {
+            gamingDevice: 'Mobile (Vertical)',
+            dialoguePacing: 'Normal',
+            toneMode: 'auto',
+            layoutType: 'classic-pip',
+        },
+        shotPlan: plan,
+        angleIdx: 0,
+    });
+    assert.match(prompt, /TOTAL = 30s, 2 shots/);
+    assert.match(prompt, /Shot 1 \(0:00–0:15, EXACT duration=15s\)/);
+    assert.match(prompt, /Shot 2 \(0:15–0:30, EXACT duration=15s\)/);
+    assert.match(prompt, /HARD MAX \d+ English words/);
+    assert.match(prompt, /dramatic_sad/);
+    assert.match(prompt, /NEVER turn, tilt, or hold up the phone screen/i);
+    assert.match(prompt, /NEVER describe the streamer pointing down/i);
+});
+
+test('buildTightenDialoguePrompt targets only the violating shots and marks final CTA shot', () => {
+    const segments = [
+        { id: 1, duration: 4, sceneMood: 'cozy_warm', dialogue: 'Too many dense multi syllable combination words here right now today' },
+        { id: 2, duration: 10, sceneMood: 'relieved_hopeful', dialogue: 'Download now!' },
+    ];
+    const p = buildTightenDialoguePrompt(segments, [{
+        idx: 0, id: 1, duration: 4, words: 10, syllables: 19, cjkChars: 0,
+        targetWords: 6, maxWords: 7, maxSyllables: 11, maxCjkChars: 11,
+    }], 'Normal');
+    assert.match(p, /Shot 1 \(4s/);
+    assert.match(p, /≤7 words AND ≤11 syllables/);
+    assert.doesNotMatch(p, /Shot 2/);
+});
+
+// ── mood & clip video prompt ─────────────────────────────────────────────────
+
+test('isSeriousMood flags tragic/crisis/suspense scenes and locked empathetic/urgent tones', () => {
+    for (const m of SERIOUS_MOODS) {
+        assert.strictEqual(isSeriousMood(m, 'auto'), true);
+    }
+    assert.strictEqual(isSeriousMood('cozy_warm', 'auto'), false);
+    assert.strictEqual(isSeriousMood('cozy_warm', 'empathetic'), true);
+    assert.strictEqual(isSeriousMood('relieved_hopeful', 'empathetic'), false, 'warm rescue resolution may soften');
+    assert.strictEqual(isSeriousMood('exciting_hype', 'urgent'), true);
+    assert.ok(TONE_MODES.includes('auto'));
+    assert.ok(SCENE_MOODS.includes('dramatic_sad'));
+});
+
+test('buildClipVideoPrompt enforces anti-smiling and vocal cue tag for serious scenes', () => {
+    const prompt = buildClipVideoPrompt({
+        segment: {
+            duration: 14,
+            sceneMood: 'dramatic_sad',
+            vocalTone: 'deeply worried, empathetic, urgent',
+            facialExpression: 'furrowed brows, concerned eyes, no smiling',
+            prompt: 'Holds up the phone screen toward the camera and points down at the download button.',
+            dialogue: 'Oh no, she is freezing in the snow. Help her rebuild the diner now.',
+        },
+        gamingDevice: 'Mobile (Vertical)',
+        toneMode: 'auto',
+    });
+
+    assert.match(prompt, /ANTI-CHEERFUL CONSTRAINT:.*DO NOT smile/i);
+    assert.match(prompt, /\[deeply worried, empathetic, urgent\] Oh no, she is freezing/);
+    assert.match(prompt, /ZERO OVERLAYS OR UI:.*NO URLs.*NO download buttons.*NO ad popups/i);
+    assert.match(prompt, /ONLY the plain back of the phone is visible/i);
+    assert.doesNotMatch(prompt, /holds up the phone screen/i);
+    assert.doesNotMatch(prompt, /points down/i);
+    assert.match(prompt, /Exact clip length is 14 seconds/);
+});
+
+test('buildClipVideoPrompt softens framing on RAI retry without dropping anti-UI guards', () => {
+    const retryPrompt = buildClipVideoPrompt({
+        segment: {
+            duration: 15,
+            sceneMood: 'cozy_warm',
+            vocalTone: 'warm and friendly',
+            facialExpression: 'relaxed attentive look',
+            prompt: 'Nods gently while looking at the lens.',
+            dialogue: 'Come unwind and restore the cozy harbor cafe today.',
+        },
+        gamingDevice: 'Hands-free (No device)',
+        toneMode: 'auto',
+        softened: true,
+    });
+    assert.match(retryPrompt, /medium-wide waist-up/i);
+    assert.match(retryPrompt, /ZERO OVERLAYS OR UI/);
+    assert.doesNotMatch(retryPrompt, /ANTI-CHEERFUL CONSTRAINT/);
+});

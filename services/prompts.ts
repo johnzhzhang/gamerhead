@@ -3,9 +3,12 @@ import { GameInfo, AvatarConfig, DialoguePacking } from "../types";
 
 // --- SHARED CONSTANTS ---
 const BASE_PERSONA = `
-You are a top-tier, high-energy gaming livestreamer (Streamer).
-You speak naturally, use gamer slang appropriately (but not cringey), and know how to retain viewers.
-Your vibe is professional yet hype. You are NOT a generic AI assistant.
+You are an authentic, top-tier gaming livestreamer (Streamer).
+You speak naturally, react genuinely to what is unfolding on screen, and know how to retain viewers.
+You are NOT a generic AI assistant. Match your emotional energy directly to the gameplay footage:
+- Dramatic, sad, freezing, abandoned, or crisis story footage → genuinely empathetic, worried, urgent, NEVER smiling or bubbly.
+- Cozy, relaxing, or satisfying gameplay → warm, friendly, conversational.
+- Fast action, combat, or big rewards → enthusiastic and high-energy.
 
 CRITICAL PRONOUN RULE: Always use gender-neutral pronouns ('they' or 'them') when referring to the streamer in all descriptions and prompts. Do not use 'he', 'she', 'him', 'his', or 'her'.
 `;
@@ -14,19 +17,19 @@ const getStreamerRules = (dialoguePacking: DialoguePacking) => {
     let wordCountText = '';
     if (dialoguePacking === 'Slow') {
         wordCountText = `
-   - **4s Segment**: MUST BE strictly between 8 and 10 words.
-   - **6s Segment**: MUST BE strictly between 12 and 15 words.
-   - **8s Segment**: MUST BE strictly between 17 and 20 words.`;
+   - **4s Segment**: MUST BE strictly between 6 and 8 words (short everyday words).
+   - **6s Segment**: MUST BE strictly between 10 and 13 words.
+   - **8s Segment**: MUST BE strictly between 14 and 17 words.`;
     } else if (dialoguePacking === 'Fast') {
         wordCountText = `
-   - **4s Segment**: MUST BE strictly between 12 and 14 words.
-   - **6s Segment**: MUST BE strictly between 18 and 21 words.
-   - **8s Segment**: MUST BE strictly between 23 and 26 words.`;
+   - **4s Segment**: MUST BE strictly between 8 and 10 words (short everyday words).
+   - **6s Segment**: MUST BE strictly between 13 and 16 words.
+   - **8s Segment**: MUST BE strictly between 18 and 21 words.`;
     } else {
         wordCountText = `
-   - **4s Segment**: MUST BE strictly between 10 and 13 words.
-   - **6s Segment**: MUST BE strictly between 15 and 18 words.
-   - **8s Segment**: MUST BE strictly between 20 and 23 words.`;
+   - **4s Segment**: MUST BE strictly between 7 and 9 words (short everyday words).
+   - **6s Segment**: MUST BE strictly between 11 and 14 words.
+   - **8s Segment**: MUST BE strictly between 16 and 19 words.`;
     }
 
     return `
@@ -36,34 +39,34 @@ CRITICAL DURATION & PACING RULES:
 3. **SEGMENTATION**: Break the script into chunks of exactly **4, 6, or 8** seconds.
 4. **STRICT WORD COUNT LIMITS**: The generated dialogue for each segment must strictly adhere to the following word count rules based on its duration (pacing is set to '${dialoguePacking}'):
 ${wordCountText}
-   - Count the words in your generated 'dialogue' for each segment and ensure they fall exactly within these ranges. Do not exceed the maximum or fall below the minimum.
-   - EXCLUDE TONALITY DESCRIPTORS: Any vocal effects or tone descriptions written in brackets or parentheses (e.g., "[ASMR whisper]", "[Excited and cheery]") MUST NOT be counted towards the word count. Only count the actual spoken words.
+   - Count the words in your generated 'dialogue' for each segment and ensure they fall strictly inside these ranges so the streamer finishes speaking with at least 0.5s to spare (NEVER cut off mid-sentence).
+   - Prefer short, punchy words over long multi-syllable words.
+   - EXCLUDE TONALITY DESCRIPTORS: Any vocal effects or tone descriptions written in brackets or parentheses (e.g., "[Worried and urgent]", "[Warm and relieved]") MUST NOT be counted towards the word count. Only count the actual spoken words.
 5. **TIMESTAMPS**: You must calculate the cumulative timestamp for each segment (e.g., "00:00", "00:06").
 
-VISUAL DESCRIPTION RULES (CRITICAL FOR VEO):
-1. **STREAMER ACTION**: Must be EXTREMELY DETAILED (Micro-Expression Level).
-   - Describe specific facial features: "Eyes wide open," "Jaw dropped," "Bit lip," "Eyebrows furrowed."
-   - Describe body language: "Leans forward aggressively," "Throws head back," "Covers mouth."
+VISUAL DESCRIPTION RULES (CRITICAL FOR VIDEO GENERATION):
+1. **STREAMER ACTION**: Must be EXTREMELY DETAILED (Micro-Expression Level) and MUST match the emotional mood of the footage.
+   - Describe specific facial features: "Furrowed brows, concerned eyes, tense expression" for sad/crisis scenes; "Eyes wide open, jaw dropped" for shock; "Warm relaxed smile" for cozy/reward moments.
+   - Describe body language: "Leans forward slightly," "Shakes head gently in disbelief," "Nods encouragingly."
 
-2. **PURE HUMAN ACTION (NO GAME ELEMENTS)**:
+2. **PURE HUMAN ACTION (NO GAME ELEMENTS OR UI)**:
    - The [Streamer Action] description must be 100% about the human.
    - **NEVER** mention what is on the screen (e.g. DO NOT say "Reacts to explosion", "Looking at the dragon").
-   - Instead use physical descriptions: "Reacts with shock", "Staring intensely at screen", "Wincing in pain".
+   - **NEVER** mention download buttons, links, URLs, ad banners, popup cards, or on-screen text.
 
 DIALOGUE & AUDIO RULES:
-1. **VOCAL EFFECTS**: If the user's "Additional Instructions" request a specific tone (e.g. ASMR, Whispering, Shouting, Crying, Sarcastic), you MUST prefix the dialogue with it in brackets.
-   - Example: Streamer Dialogue: "[ASMR whisper] Guys, look at this texture..."
-   - Example: Streamer Dialogue: "[Shouting loudly] No way! No way!"
-   - This allows the video generation model to produce the correct audio style.
+1. **VOCAL EFFECTS**: Prefix serious/dramatic scenes or custom voice styles with an explicit tone tag in brackets (e.g., "[Worried, empathetic, serious]", "[Urgent, tense]", "[ASMR whisper]") so the video model matches the vocal delivery to the scene.
+2. **NO URLS**: Never speak, spell out, or mention any URL or web address.
 
 FORMATTING RULES:
 1. Refer to the character as 'Streamer'. Use gender-neutral pronouns ('they'/'them') when referring to the streamer. Do not use 'he' or 'she'.
 
 NEGATIVE CONSTRAINTS (DO NOT INCLUDE):
-1. DO NOT describe the streamer turning the phone/screen towards the camera/viewers.
-2. DO NOT mention music, singing, or dancing.
-3. DO NOT describe actions associated with music (e.g. "nodding head to beat").
-4. DO NOT describe any camera movements, zoom, panning, tilting, tracking, or scene transitions. The camera perspective must remain completely static (locked tripod shot).
+1. DO NOT describe the streamer turning, lifting, tilting, or showing a phone/screen towards the camera/viewers.
+2. DO NOT describe the streamer pointing down or below at a download button, link, or banner (even during the CTA — use direct eye contact and a warm nod instead).
+3. DO NOT mention music, singing, or dancing.
+4. DO NOT describe actions associated with music (e.g. "nodding head to beat").
+5. DO NOT describe any camera movements, zoom, panning, tilting, tracking, or scene transitions. The camera perspective must remain completely static (locked tripod shot).
 `;
 };
 
@@ -131,9 +134,11 @@ export const constructAvatarPrompt = (config: AvatarConfig): string => {
 
     if (config.gamingDevice) {
         if (config.gamingDevice === 'Mobile (Vertical)') {
-            deviceInstruction = `\n- Action: Streamer is holding and playing a mobile phone vertically (portrait mode). Only back of phone is visible`;
+            deviceInstruction = `\n- Action: Streamer is holding and playing a mobile phone vertically (portrait mode) facing themselves. CRITICAL: ONLY the plain back of the phone is visible to the camera — the phone screen is turned completely away from the lens and NEVER visible.`;
+            negativeExtra = `, visible phone screen, phone screen facing camera, selfie screen, game UI on phone`;
         } else if (config.gamingDevice === 'Mobile (Horizontal)') {
-            deviceInstruction = `\n- Action: Streamer is holding and playing a mobile phone horizontally (landscape mode). Only back of phone is visible`;
+            deviceInstruction = `\n- Action: Streamer is holding and playing a mobile phone horizontally (landscape mode) with both hands facing themselves. CRITICAL: ONLY the plain back of the phone is visible to the camera — the phone screen is turned completely away from the lens and NEVER visible.`;
+            negativeExtra = `, visible phone screen, phone screen facing camera, selfie screen, game UI on phone`;
         } else if (config.gamingDevice === 'PC') {
             deviceInstruction = `\n- Action: Streamer is using a keyboard and mouse on a desk.`;
         } else if (config.gamingDevice === 'Console') {
@@ -144,6 +149,11 @@ export const constructAvatarPrompt = (config: AvatarConfig): string => {
             negativeExtra = `, keyboard, mouse, computer, PC, laptop, monitor, monitors, desktop setup, gaming PC, controller, gamepad, phone, mobile device, equipment blocking view`;
         }
     }
+
+    const wantsBigSmile = /\b(big smile|grinning|laughing|beaming|huge smile|ecstatic|laugh)\b|大笑|灿烂微笑|哈哈/i.test(config.appearance || '');
+    const expressionInstruction = wantsBigSmile
+        ? `- Expression: Match the expression described in Appearance naturally.`
+        : `- Expression: Natural, attentive, emotionally neutral and engaged (relaxed closed mouth — NOT an exaggerated wide grin), so the streamer can animate authentically into either serious/empathetic or upbeat scenes.`;
 
     // Background removal has no alpha route: the image model returns RGB PNG even
     // when transparency is requested, and the video models output yuv420p. So the
@@ -174,13 +184,14 @@ TECHNICAL SPECS (CAMERA):
 - Perspective: Wide-angle, direct frontal, slight overhead, shot. Looking down slightly at the streamer.
 - Framing: Close-up. Head and top of shoulders only.
 ${gazeInstruction}
+${expressionInstruction}
 
 SUBJECT:
 - Appearance: ${config.appearance}
 ${backgroundBlock}${deviceInstruction}
 
 NEGATIVE PROMPT (DO NOT INCLUDE):
-- Text, overlays, UI, HUDs, watermarks, microphones covering the face, headphones covering the eyes${negativeExtra}${config.removeBackground ? ', any background scenery, room, furniture, window, gradient background, green clothing, green hair' : ''}.
+- Text, overlays, UI, HUDs, URLs, website links, download buttons, ad banners, popup cards, watermarks, microphones covering the face, headphones covering the eyes${negativeExtra}${config.removeBackground ? ', any background scenery, room, furniture, window, gradient background, green clothing, green hair' : ''}.
 `;
 };
 
@@ -245,24 +256,24 @@ export const constructVeoGenerationPrompt = (
         deviceNegatives = ' No mobile phones, no keyboard, no mouse, no desk blocking the view.';
         deviceStablity = '8. CONSOLE GAMEPLAY: Streamer holds a standard game controller (gamepad) with both hands.';
     } else if (gamingDevice === 'Mobile (Vertical)') {
-        deviceNegatives = ' No game controllers, no keyboards, no mouse.';
-        deviceStablity = '8. MOBILE VERTICAL: Streamer holds phone VERTICALLY (Portrait) with both hands. Phone orientation is fixed. No device rotation.';
+        deviceNegatives = ' No game controllers, no keyboards, no mouse, no visible phone screen facing camera.';
+        deviceStablity = '8. MOBILE VERTICAL: Streamer holds phone VERTICALLY (Portrait) facing ONLY themselves. ONLY the plain back of the phone is visible to the camera — NEVER turn, tilt, or show the phone screen toward the lens. Maintain steady hand/phone posture.';
     } else if (gamingDevice === 'Mobile (Horizontal)') {
-        deviceNegatives = ' No game controllers, no keyboards, no mouse.';
-        deviceStablity = '8. MOBILE HORIZONTAL: Streamer holds phone HORIZONTALLY (Landscape) with both hands. Phone orientation is fixed. No device rotation.';
+        deviceNegatives = ' No game controllers, no keyboards, no mouse, no visible phone screen facing camera.';
+        deviceStablity = '8. MOBILE HORIZONTAL: Streamer holds phone HORIZONTALLY (Landscape) with both hands facing ONLY themselves. ONLY the plain back of the phone is visible to the camera — NEVER turn, tilt, or show the phone screen toward the lens. Maintain steady hand/phone posture.';
     }
 
     return `
-    IMAGE-TO-VIDEO GENERATION.
+    IMAGE-TO-VIDEO GENERATION — REAL-WORLD WEBCAM FOOTAGE ONLY.
 
     STRICT TECHNICAL CONSTRAINTS (MUST FOLLOW):
     1. CAMERA: **TRIPOD SHOT**. LOCKED OFF. ABSOLUTELY NO CAMERA MOVEMENT. NO ZOOM. NO PAN. NO TILT.
     2. SHOT CONTINUITY: Single continuous take. No cuts.
     ${gazeVideoInstruction}
-    3. OVERLAYS: No text, no subtitles, no UI.
-    4. AUDIO: ${hasDialogue ? 'Speech only.' : 'Silence.'} NO MUSIC. NO SFX.
-    5. DURATION: Exactly ${durationSeconds} seconds.
-    6. NEGATIVE PROMPT: No gameplay footage. No video game UI. No HUD. No CGI characters next to streamer. No music. No SFX. No camera movements. No scene cuts. No graphics or animations. No camera zoom, no camera panning, no camera tilting, no dolly shots, no crane shots, no tracking shots, no focus pulls.${deviceNegatives}
+    4. ZERO OVERLAYS OR UI: Pure real-world person on webcam ONLY. ABSOLUTELY NO on-screen text, NO subtitles, NO URLs, NO website links, NO download buttons, NO ad popups, NO game cards, NO HUD, NO banners, NO floating graphics, NO watermarks.
+    5. AUDIO & SPEECH TIMING: ${hasDialogue ? `Clean natural spoken human voice ONLY with accurate lip sync. Finish the entire line cleanly with at least 0.5 seconds of quiet visual reaction remaining before the ${durationSeconds}s clip ends (never cut off mid-word).` : 'Silence.'} NO MUSIC. NO SFX.
+    6. DURATION: Exactly ${durationSeconds} seconds.
+    7. NEGATIVE PROMPT: No gameplay footage. No video game UI. No HUD. No download buttons, popups, banners, or URL bars. No CGI characters next to streamer. No music. No SFX. No camera movements. No scene cuts. No graphics or animations. No camera zoom, no camera panning, no camera tilting, no dolly shots, no crane shots, no tracking shots, no focus pulls.${deviceNegatives}
     ${deviceStablity}
 
     SUBJECT:

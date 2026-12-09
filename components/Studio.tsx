@@ -1,8 +1,15 @@
 
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import NeonButton from './NeonButton';
-import { ScriptResult, AvatarConfig, VeoSegment, LayoutType, TargetAspectRatio, PipPlacement, StackedPlacement, ExportRecord, VideoModel } from '../types';
-import { generateVeoClip, stitchClipsServer, burnSubtitlesServer, saveExportToGcs } from '../services/gemini';
+import {
+  ScriptResult, AvatarConfig, VeoSegment, LayoutType, TargetAspectRatio,
+  PipPlacement, StackedPlacement, ExportRecord, VideoModel, ToneMode,
+  DialoguePacking, ClipQcRecord,
+} from '../types';
+import {
+  generateVeoClip, stitchClipsServer, burnSubtitlesServer, saveExportToGcs,
+  fetchAppConfig, generateMoodStartFrame,
+} from '../services/gemini';
 import { compositePipVideo } from '../utils/videoUtils';
 import { logEvent } from '../services/logging';
 import { buildFallbackSrt } from '../utils/subtitles';
@@ -13,10 +20,77 @@ import { buildFallbackSrt } from '../utils/subtitles';
  */
 type DeliverMode = 'download' | 'preview';
 
-interface StudioProps {  scriptResult: ScriptResult | null;
+const SERIOUS_MOODS = new Set(['dramatic_sad', 'urgent_crisis', 'tense_suspense']);
+const MOOD_LABEL: Record<string, string> = {
+  dramatic_sad: 'Dramatic / Sad',
+  urgent_crisis: 'Urgent Crisis',
+  tense_suspense: 'Tense',
+  cozy_warm: 'Cozy',
+  exciting_hype: 'High Energy',
+  funny_playful: 'Playful',
+  relieved_hopeful: 'Relieved',
+};
+const isSeriousClientMood = (sceneMood?: string, toneMode?: ToneMode): boolean => (
+  toneMode === 'empathetic'
+  || toneMode === 'urgent'
+  || (sceneMood ? SERIOUS_MOODS.has(sceneMood.toLowerCase()) : false)
+);
+
+const QC_ISSUE_LABEL: Record<string, string> = {
+  empty_audio: 'missing audio',
+  phone_screen_leak: 'phone screen visible',
+  ui_artifact: 'fake UI / text overlay',
+  speech_cutoff: 'speech cut off at end',
+  speech_repeat: 'repeated phrase',
+  speech_stall: 'mid-speech stall',
+  tone_mismatch: 'tone mismatch',
+};
+
+const StudioQcBadge: React.FC<{
+  qc?: ClipQcRecord | null;
+  expanded?: boolean;
+  onToggle?: () => void;
+}> = ({ qc, expanded = false, onToggle }) => {
+  if (!qc || !qc.checked) return null;
+  const toneClass = !qc.pass
+    ? 'bg-amber-900/40 text-amber-300 border-amber-700/60 hover:bg-amber-900/60'
+    : qc.retries > 0
+      ? 'bg-emerald-900/35 text-emerald-300 border-emerald-700/60 hover:bg-emerald-900/50'
+      : 'bg-emerald-900/25 text-emerald-400 border-emerald-800/50 hover:bg-emerald-900/40';
+  const label = !qc.pass
+    ? `⚠ Review${qc.retries > 0 ? ` (${qc.retries} retry)` : ''}`
+    : qc.retries > 0
+      ? `QC ✓ (${qc.retries} retried)`
+      : 'QC ✓';
+  const title = !qc.pass
+    ? `Suggested review: ${(qc.issues || []).map(c => QC_ISSUE_LABEL[c] || c).join(', ') || qc.summary}`
+    : qc.retries > 0
+      ? `Passed QC after ${qc.retries} auto-retry`
+      : 'Passed automated audio & visual QC';
+  const baseClass = `inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold border transition-colors ${toneClass}`;
+  if (onToggle) {
+    return (
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={expanded}
+        title={`${title} — click to ${expanded ? 'hide' : 'view'} QC details`}
+        className={`${baseClass} cursor-pointer`}
+      >
+        {label}
+        <span className="ml-1 text-[8px] opacity-75" aria-hidden="true">{expanded ? '▲' : '▼'}</span>
+      </button>
+    );
+  }
+  return <span title={title} className={baseClass}>{label}</span>;
+};
+
+interface StudioProps {
+  scriptResult: ScriptResult | null;
   segments: VeoSegment[];
   setSegments: React.Dispatch<React.SetStateAction<VeoSegment[]>>;
   avatarImage: string | null;
+  avatarImageGcsUri?: string | null;
   avatarConfig: AvatarConfig;
   gameplayFile: File | null;
   layoutType: LayoutType;
@@ -28,6 +102,8 @@ interface StudioProps {  scriptResult: ScriptResult | null;
   statusMessage: string;
   externalError: string | null;
   gamingDevice?: string;
+  toneMode?: ToneMode;
+  dialoguePacking?: DialoguePacking;
   /** Called whenever a render is persisted to GCS, so it lands in project history. */
   onExportSaved?: (record: ExportRecord) => void;
 }
@@ -37,6 +113,7 @@ const Studio: React.FC<StudioProps> = ({
     segments,
     setSegments,
     avatarImage,
+    avatarImageGcsUri,
     avatarConfig,
     gameplayFile,
     layoutType,
@@ -48,6 +125,8 @@ const Studio: React.FC<StudioProps> = ({
     statusMessage,
     externalError,
     gamingDevice,
+    toneMode = 'auto',
+    dialoguePacking = 'Normal',
     onExportSaved
 }) => {
   const [error, setError] = useState<string | null>(null);
@@ -103,6 +182,25 @@ const Studio: React.FC<StudioProps> = ({
 
   // Generation Mode Selection (Single vs 2 Options)
   const [genMode, setGenMode] = useState<'single' | 'options'>('single');
+
+  // v1.9 Studio ↔ Autopilot parity toggles (initialized from /api/config)
+  const [seamlessExtend, setSeamlessExtend] = useState(true);
+  const [autoMoodStartFrame, setAutoMoodStartFrame] = useState(true);
+  const [autoClipQc, setAutoClipQc] = useState(true);
+  const [maxClipSeconds, setMaxClipSeconds] = useState(10);
+  const [generatingStatus, setGeneratingStatus] = useState<Record<number, string>>({});
+  const [expandedQcShots, setExpandedQcShots] = useState<Record<number, boolean>>({});
+  const moodFrameCacheRef = useRef<{ key: string; imageData: string } | null>(null);
+
+  useEffect(() => {
+      fetchAppConfig().then((cfg) => {
+          if (!cfg) return;
+          setSeamlessExtend(cfg.seamlessContinuityDefault);
+          setAutoMoodStartFrame(cfg.moodStartFrameDefault);
+          setAutoClipQc(cfg.qcEnabled);
+          setMaxClipSeconds(cfg.maxClipSeconds || 10);
+      }).catch(() => {});
+  }, []);
 
   // Burn subtitles on export (built from script dialogue)
   const [burnSubtitles, setBurnSubtitles] = useState(false);
@@ -169,7 +267,9 @@ const Studio: React.FC<StudioProps> = ({
                   ...seg,
                   selectedOptionIndex: optionIndex,
                   videoUrl: seg.videoOptions[optionIndex],
-                  videoGcsUri: seg.videoOptionGcsUris?.[optionIndex]
+                  videoGcsUri: seg.videoOptionGcsUris?.[optionIndex],
+                  qc: seg.videoOptionQcs?.[optionIndex] ?? null,
+                  extended: seg.videoOptionExtended?.[optionIndex],
               };
           }
           return newSegs;
@@ -186,58 +286,111 @@ const Studio: React.FC<StudioProps> = ({
     const controller = new AbortController();
     abortControllerRef.current = controller;
 
-    let startImageBase64: string | null = null;
-
-    // Determine Strategy
-    // Index 0 always uses avatar.
-    // Index > 0 uses user preference (defaulting to 'continuity' if not set)
-    const strategy = index === 0 ? 'avatar' : (segments[index].startingFrame || 'continuity');
+    const currentSegment = segments[index];
+    const strategy = index === 0 ? 'avatar' : (currentSegment.startingFrame || 'continuity');
     const prevSegment = index > 0 ? segments[index - 1] : null;
     const prevUrl = prevSegment?.videoUrl || null;
 
-    if (strategy === 'avatar') {
-        // Use original high-quality avatar
-        startImageBase64 = avatarImage;
-    } else {
-        // Continuity point: Use previous frame
-        if (!prevSegment || !prevUrl) {
-            setError(`Cannot generate Shot ${index + 1}. Previous shot video is missing (Required for continuity).`);
-            abortControllerRef.current = null;
-            return;
-        }
-
-        try {
-            startImageBase64 = await extractLastFrame(prevUrl);
-        } catch (e) {
-            console.error("Frame extraction failed", e);
-            setError("Failed to extract starting frame from previous clip. Please regenerate previous clip.");
-            abortControllerRef.current = null;
-            return;
-        }
+    if (strategy === 'continuity' && (!prevSegment || !prevUrl)) {
+        setError(`Cannot generate Shot ${index + 1}. Previous shot video is missing (Required for continuity).`);
+        abortControllerRef.current = null;
+        return;
     }
-
-    if (!startImageBase64) {
+    if (strategy === 'avatar' && !avatarImage) {
         setError("Missing starting image source.");
         abortControllerRef.current = null;
         return;
     }
 
-    // Update state to generating
+    const setStatus = (text: string) => {
+        setGeneratingStatus(prev => ({ ...prev, [index]: text }));
+    };
+
+    // Update state to generating immediately so mood-frame & frame-extraction show progress
     setSegments(prev => {
         const newSegs = [...prev];
         newSegs[index] = {
             ...newSegs[index],
             isGenerating: true,
             videoUrl: undefined,
+            videoGcsUri: undefined,
             videoOptions: undefined,
-            selectedOptionIndex: undefined
+            videoOptionGcsUris: undefined,
+            videoOptionQcs: undefined,
+            videoOptionExtended: undefined,
+            selectedOptionIndex: undefined,
+            qc: undefined,
+            extended: undefined,
         };
         return newSegs;
     });
     setError(null);
+    setStatus('Preparing start frame...');
+
+    const avatarPromptText = [avatarConfig.appearance, avatarConfig.setting]
+        .map(s => (s || '').trim())
+        .filter(Boolean)
+        .join('. ');
 
     try {
-        const currentSegment = segments[index];
+        let startImageBase64: string | null = null;
+
+        if (strategy === 'avatar') {
+            startImageBase64 = avatarImage;
+            if (autoMoodStartFrame && isSeriousClientMood(currentSegment.sceneMood, toneMode) && avatarImage) {
+                const cacheKey = `${avatarImageGcsUri || `${avatarImage.length}:${avatarImage.slice(-64)}`}|${Boolean(avatarConfig.removeBackground)}`;
+                if (moodFrameCacheRef.current?.key === cacheKey) {
+                    startImageBase64 = moodFrameCacheRef.current.imageData;
+                } else {
+                    setStatus('Matching serious start frame...');
+                    try {
+                        const moodFrame = await generateMoodStartFrame({
+                            avatarGcsUri,
+                            avatarBase64: avatarImage,
+                            avatarPrompt: avatarPromptText,
+                            gamingDevice,
+                            aspectRatio: avatarConfig.aspectRatio,
+                            removeBackground: Boolean(avatarConfig.removeBackground),
+                            signal: controller.signal,
+                        });
+                        if (moodFrame?.imageData) {
+                            moodFrameCacheRef.current = { key: cacheKey, imageData: moodFrame.imageData };
+                            startImageBase64 = moodFrame.imageData;
+                        }
+                    } catch (moodErr: any) {
+                        if (moodErr?.name === 'AbortError') throw moodErr;
+                        console.warn('[Studio] Serious mood start frame skipped (using base avatar):', moodErr?.message);
+                    }
+                }
+            }
+        } else {
+            // Always extract the previous clip's last frame — used directly for
+            // image-to-video, and as an instant fallback if Omni Extend fails.
+            startImageBase64 = await extractLastFrame(prevUrl!);
+        }
+
+        if (!startImageBase64) {
+            throw new Error("Missing starting image source.");
+        }
+
+        const useExtend = strategy === 'continuity'
+            && seamlessExtend
+            && Boolean(prevSegment?.videoGcsUri)
+            && currentSegment.duration <= 10;
+
+        setStatus(useExtend ? 'Extending seamlessly (Omni 1.2)...' : 'Generating clip...');
+
+        const clipOpts = {
+            segment: currentSegment,
+            avatarPrompt: avatarPromptText,
+            toneMode,
+            dialoguePacing: dialoguePacking,
+            isFinalShot: index === segments.length - 1,
+            prevClipGcsUri: useExtend ? prevSegment?.videoGcsUri : undefined,
+            enableExtend: useExtend,
+            enableQc: autoClipQc,
+            onStatus: setStatus,
+        };
 
         if (genMode === 'options') {
             const p1 = generateVeoClip(
@@ -248,7 +401,8 @@ const Studio: React.FC<StudioProps> = ({
                 currentSegment.duration,
                 veoModel,
                 controller.signal,
-                gamingDevice
+                gamingDevice,
+                clipOpts
             );
             const p2 = generateVeoClip(
                 currentSegment.prompt,
@@ -258,7 +412,8 @@ const Studio: React.FC<StudioProps> = ({
                 currentSegment.duration,
                 veoModel,
                 controller.signal,
-                gamingDevice
+                gamingDevice,
+                clipOpts
             );
 
             const [res1, res2] = await Promise.all([p1, p2]);
@@ -269,6 +424,8 @@ const Studio: React.FC<StudioProps> = ({
                     ...newSegs[index],
                     videoOptions: [res1.blobUrl, res2.blobUrl],
                     videoOptionGcsUris: [res1.gcsUri, res2.gcsUri],
+                    videoOptionQcs: [res1.qc ?? null, res2.qc ?? null],
+                    videoOptionExtended: [res1.extended, res2.extended],
                     videoUrl: undefined, // Needs user choice
                     videoGcsUri: undefined,
                     selectedOptionIndex: undefined,
@@ -287,15 +444,19 @@ const Studio: React.FC<StudioProps> = ({
                 currentSegment.duration,
                 veoModel,
                 controller.signal,
-                gamingDevice
+                gamingDevice,
+                clipOpts
             );
 
             setSegments(prev => {
                 const newSegs = [...prev];
                 newSegs[index] = {
                     ...newSegs[index],
+                    dialogue: clip.updatedDialogue || newSegs[index].dialogue,
                     videoUrl: clip.blobUrl,
                     videoGcsUri: clip.gcsUri,
+                    qc: clip.qc ?? null,
+                    extended: clip.extended,
                     generatedAt: Date.now(),
                     generatedUsingPrevUrl: prevUrl || undefined,
                     isGenerating: false
@@ -304,7 +465,6 @@ const Studio: React.FC<StudioProps> = ({
             });
         }
 
-        // Clear abort ref if we finished successfully without aborting
         if (abortControllerRef.current === controller) {
              abortControllerRef.current = null;
         }
@@ -326,14 +486,33 @@ const Studio: React.FC<StudioProps> = ({
         if (abortControllerRef.current === controller) {
              abortControllerRef.current = null;
         }
+    } finally {
+        setGeneratingStatus(prev => {
+            const next = { ...prev };
+            delete next[index];
+            return next;
+        });
     }
-  }, [segments, avatarImage, avatarConfig.aspectRatio, setSegments, veoModel, genMode, gamingDevice]);
+  }, [
+      segments, avatarImage, avatarImageGcsUri, avatarConfig.aspectRatio,
+      avatarConfig.appearance, avatarConfig.setting, avatarConfig.removeBackground,
+      setSegments, veoModel, genMode, gamingDevice, toneMode, dialoguePacking,
+      seamlessExtend, autoMoodStartFrame, autoClipQc,
+  ]);
 
   const updateSegmentField = (index: number, field: 'prompt' | 'dialogue', value: string) => {
       setSegments(prev => {
           const newSegs = [...prev];
           // @ts-ignore
           newSegs[index] = { ...newSegs[index], [field]: value };
+          return newSegs;
+      });
+  };
+
+  const updateSegmentDuration = (index: number, duration: number) => {
+      setSegments(prev => {
+          const newSegs = [...prev];
+          newSegs[index] = { ...newSegs[index], duration };
           return newSegs;
       });
   };
@@ -620,9 +799,12 @@ const Studio: React.FC<StudioProps> = ({
                  <span>🎬</span> Production Studio
              </h1>
              <p className="text-gray-400">Review shots, generate clips sequentially, and stitch them together.</p>
-             <div className="mt-2 flex gap-2">
+             <div className="mt-2 flex flex-wrap gap-2">
                  <span className="text-xs bg-gray-800 text-gray-400 px-2 py-1 rounded border border-gray-700">Format: {targetAspectRatio}</span>
                  <span className="text-xs bg-gray-800 text-gray-400 px-2 py-1 rounded border border-gray-700">Layout: {layoutType}</span>
+                 {toneMode && toneMode !== 'auto' && (
+                     <span className="text-xs bg-blue-900/20 text-blue-300 px-2 py-1 rounded border border-blue-800/50">Tone: {toneMode}</span>
+                 )}
              </div>
              {scriptResult?.groundingUrls && scriptResult.groundingUrls.length > 0 && (
                  <div className="mt-3 flex flex-wrap gap-2 items-center">
@@ -714,6 +896,36 @@ const Studio: React.FC<StudioProps> = ({
                             Choose 1 of 2 before final editing.
                          </div>
                     </div>
+
+                    <div className="bg-[#2D2D2D] px-3 py-2 rounded-xl border border-gray-700 shadow-float backdrop-blur-md flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                         <label className="flex items-center gap-1.5 text-[11px] text-gray-200 cursor-pointer select-none" title="Chains Prev Clip shots using Omni 1.2 native extend for seamless pose and voice">
+                             <input
+                                 type="checkbox"
+                                 checked={seamlessExtend}
+                                 onChange={(e) => setSeamlessExtend(e.target.checked)}
+                                 className="w-3.5 h-3.5 accent-google-blue cursor-pointer"
+                             />
+                             <span>Seamless Extend</span>
+                         </label>
+                         <label className="flex items-center gap-1.5 text-[11px] text-gray-200 cursor-pointer select-none" title="Uses Nano Banana 3 to generate a concerned/serious start frame for tragic or urgent shots">
+                             <input
+                                 type="checkbox"
+                                 checked={autoMoodStartFrame}
+                                 onChange={(e) => setAutoMoodStartFrame(e.target.checked)}
+                                 className="w-3.5 h-3.5 accent-google-blue cursor-pointer"
+                             />
+                             <span>Mood Start Frame</span>
+                         </label>
+                         <label className="flex items-center gap-1.5 text-[11px] text-gray-200 cursor-pointer select-none" title="Runs FFmpeg audio + Gemini 4 multimodal QC with 1 automatic targeted retry on defects">
+                             <input
+                                 type="checkbox"
+                                 checked={autoClipQc}
+                                 onChange={(e) => setAutoClipQc(e.target.checked)}
+                                 className="w-3.5 h-3.5 accent-google-blue cursor-pointer"
+                             />
+                             <span>Auto QC</span>
+                         </label>
+                    </div>
                 </div>
 
                 {/* Right: Actions */}
@@ -774,19 +986,93 @@ const Studio: React.FC<StudioProps> = ({
                             <div className="grid grid-cols-1 lg:grid-cols-12 gap-0">
                                 {/* Left: Editor */}
                                 <div className="lg:col-span-5 p-6 border-b lg:border-b-0 lg:border-r border-gray-700">
-                                    <div className="flex justify-between items-center mb-4">
-                                        <div className="flex items-center gap-2">
+                                    <div className="flex justify-between items-center gap-2 mb-4 flex-wrap">
+                                        <div className="flex items-center gap-2 flex-wrap">
                                             <span className="text-gray-500 font-mono font-bold text-sm">SHOT {idx + 1}</span>
                                             {strategy === 'avatar' && idx > 0 && (
                                                 <span className="text-[10px] bg-blue-900/30 text-blue-300 px-1.5 py-0.5 rounded border border-blue-800/50" title="Resets visual quality using original avatar">
                                                     KEYFRAME
                                                 </span>
                                             )}
+                                            {seg.sceneMood && (
+                                                <span
+                                                    className={`text-[10px] px-1.5 py-0.5 rounded border font-medium ${
+                                                        SERIOUS_MOODS.has(seg.sceneMood.toLowerCase())
+                                                            ? 'bg-rose-950/50 text-rose-300 border-rose-800/50'
+                                                            : 'bg-sky-950/40 text-sky-300 border-sky-800/50'
+                                                    }`}
+                                                    title={seg.vocalTone ? `Tone: ${seg.vocalTone}` : undefined}
+                                                >
+                                                    {MOOD_LABEL[seg.sceneMood] || seg.sceneMood}
+                                                </span>
+                                            )}
+                                            {seg.extended && (
+                                                <span className="text-[10px] bg-purple-950/50 text-purple-300 px-1.5 py-0.5 rounded border border-purple-800/50" title="Generated with Omni 1.2 native extend continuity">
+                                                    EXTEND
+                                                </span>
+                                            )}
+                                            <StudioQcBadge
+                                                qc={seg.qc}
+                                                expanded={Boolean(expandedQcShots[idx])}
+                                                onToggle={seg.qc?.checked ? () => setExpandedQcShots(prev => ({ ...prev, [idx]: !prev[idx] })) : undefined}
+                                            />
                                         </div>
-                                        <span className="text-xs font-bold text-gray-300 bg-gray-700 px-2 py-1 rounded">
-                                            {seg.duration}s
-                                        </span>
+                                        <select
+                                            value={seg.duration}
+                                            disabled={seg.isGenerating}
+                                            onChange={(e) => updateSegmentDuration(idx, Number(e.target.value))}
+                                            aria-label={`Shot ${idx + 1} duration`}
+                                            className="text-xs font-bold text-gray-200 bg-gray-700 border border-gray-600 px-2 py-1 rounded outline-none focus:ring-1 focus:ring-google-blue disabled:opacity-50"
+                                        >
+                                            {Array.from(new Set([
+                                                ...Array.from({ length: Math.max(1, maxClipSeconds - 3 + 1) }, (_, k) => k + 3),
+                                                seg.duration,
+                                            ])).sort((a, b) => a - b).map((sec) => (
+                                                <option key={sec} value={sec}>{sec}s</option>
+                                            ))}
+                                        </select>
                                     </div>
+
+                                    {seg.qc?.checked && expandedQcShots[idx] && (
+                                        <div className="mb-4 rounded-lg bg-gray-900/80 border border-gray-700/80 px-3 py-2.5 text-[11px] space-y-1.5 animate-fade-in">
+                                            <div className="flex items-center justify-between text-gray-300">
+                                                <span className="font-semibold">
+                                                    {seg.qc.pass ? '✓ Passed Automated QC' : '⚠ Suggested Manual Review'}
+                                                    {seg.qc.retries > 0 ? ` · ${seg.qc.retries} auto-retry` : ''}
+                                                </span>
+                                                <span className="text-[10px] text-gray-500">FFmpeg Audio + Gemini 4</span>
+                                            </div>
+                                            {seg.qc.repairedIssues?.length > 0 && (
+                                                <div className="flex items-center gap-1 flex-wrap">
+                                                    <span className="text-[10px] text-emerald-400/80">Auto-fixed:</span>
+                                                    {seg.qc.repairedIssues.map((code) => (
+                                                        <span key={code} className="px-1.5 py-0.5 rounded bg-emerald-950/70 border border-emerald-800/50 text-[10px] text-emerald-300">
+                                                            {QC_ISSUE_LABEL[code] || code}
+                                                        </span>
+                                                    ))}
+                                                </div>
+                                            )}
+                                            {!seg.qc.pass && seg.qc.issues?.length > 0 && (
+                                                <div className="flex items-center gap-1 flex-wrap">
+                                                    {seg.qc.issues.map((code) => (
+                                                        <span key={code} className="px-1.5 py-0.5 rounded bg-amber-950/70 border border-amber-700/60 text-[10px] text-amber-300">
+                                                            {QC_ISSUE_LABEL[code] || code}
+                                                        </span>
+                                                    ))}
+                                                </div>
+                                            )}
+                                            {seg.qc.summary && (
+                                                <p className="text-gray-400 leading-relaxed">{seg.qc.summary}</p>
+                                            )}
+                                            {seg.qc.audio && (
+                                                <p className="text-[10px] text-gray-500">
+                                                    Audio: {seg.qc.audio.duration.toFixed(1)}s
+                                                    {seg.qc.audio.maxMidPauseSecs != null ? ` · max pause ${seg.qc.audio.maxMidPauseSecs.toFixed(1)}s` : ''}
+                                                    {seg.qc.audio.trailingSilenceSecs != null ? ` · tail silence ${seg.qc.audio.trailingSilenceSecs.toFixed(2)}s` : ''}
+                                                </p>
+                                            )}
+                                        </div>
+                                    )}
                                     
                                     <div className="space-y-4">
                                         <div>
@@ -832,8 +1118,10 @@ const Studio: React.FC<StudioProps> = ({
                                                 </button>
                                             </div>
                                             {strategy === 'continuity' && (
-                                                <p className="text-[9px] text-gray-500 mt-2 text-center leading-tight opacity-70">
-                                                    Note: Repeated use may degrade quality over time.
+                                                <p className="text-[9px] text-gray-500 mt-2 text-center leading-tight opacity-80">
+                                                    {seamlessExtend && seg.duration <= 10
+                                                        ? 'Omni 1.2 native extend: seamless pose & voice.'
+                                                        : 'Seeds from previous clip last frame.'}
                                                 </p>
                                             )}
                                         </div>
@@ -842,7 +1130,9 @@ const Studio: React.FC<StudioProps> = ({
                                     {seg.isGenerating ? (
                                         <>
                                             <div className="w-10 h-10 border-4 border-google-blue border-t-transparent rounded-full animate-spin mb-2"></div>
-                                            <span className="text-[11px] text-google-blue font-bold">Generating...</span>
+                                            <span className="text-[11px] text-google-blue font-bold text-center px-2">
+                                                {generatingStatus[idx] || 'Generating...'}
+                                            </span>
                                             {genMode === 'options' && (
                                                 <span className="text-[9px] text-gray-500">Producing 2 Options</span>
                                             )}
@@ -922,10 +1212,19 @@ const Studio: React.FC<StudioProps> = ({
                                                             controls
                                                             className="w-full object-contain aspect-video"
                                                         />
-                                                        <div className={`p-1.5 text-[10px] font-bold text-center transition-colors uppercase ${
+                                                        <div className={`p-1.5 text-[10px] font-bold text-center transition-colors uppercase flex items-center justify-center gap-1.5 ${
                                                             isSelected ? 'bg-google-green text-gray-900' : 'bg-black/40 text-gray-400 group-hover:text-white'
                                                         }`}>
-                                                            {isSelected ? '✓ Chosen Option ' + (oIdx + 1) : 'Use Option ' + (oIdx + 1)}
+                                                            <span>{isSelected ? '✓ Chosen Option ' + (oIdx + 1) : 'Use Option ' + (oIdx + 1)}</span>
+                                                            {seg.videoOptionQcs?.[oIdx]?.checked && (
+                                                                <span className={
+                                                                    isSelected
+                                                                        ? (seg.videoOptionQcs[oIdx]!.pass ? 'text-gray-900' : 'text-amber-950')
+                                                                        : (seg.videoOptionQcs[oIdx]!.pass ? 'text-emerald-400' : 'text-amber-300')
+                                                                }>
+                                                                    {seg.videoOptionQcs[oIdx]!.pass ? '· QC ✓' : '· ⚠'}
+                                                                </span>
+                                                            )}
                                                         </div>
                                                     </div>
                                                 );
@@ -944,9 +1243,9 @@ const Studio: React.FC<StudioProps> = ({
                                         </div>
                                     )}
                                     {seg.isGenerating && (
-                                        <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center z-10">
+                                        <div className="absolute inset-0 bg-black/80 flex flex-col items-center justify-center z-10 px-4 text-center">
                                             <div className="w-10 h-10 border-4 border-google-blue border-t-transparent rounded-full animate-spin mb-3"></div>
-                                            <span className="text-google-blue text-sm font-bold">Producing...</span>
+                                            <span className="text-google-blue text-sm font-bold">{generatingStatus[idx] || 'Producing...'}</span>
                                         </div>
                                     )}
                                 </div>

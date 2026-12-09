@@ -2,7 +2,15 @@
 import React, { useState } from 'react';
 import NeonButton from './NeonButton';
 import { TextField, TextArea } from './TextInput';
-import { GameInfo, LayoutType, TargetAspectRatio, GamingDevice } from '../types';
+import { GameInfo, LayoutType, TargetAspectRatio, GamingDevice, ToneMode } from '../types';
+
+const TONE_MODE_OPTIONS: { value: ToneMode; label: string; hint: string }[] = [
+  { value: 'auto', label: 'Auto', hint: 'Match gameplay mood' },
+  { value: 'empathetic', label: 'Empathetic', hint: 'Worried & dramatic' },
+  { value: 'urgent', label: 'Urgent', hint: 'Tense & high-stakes' },
+  { value: 'cozy', label: 'Cozy', hint: 'Warm & relaxed' },
+  { value: 'energetic', label: 'Energetic', hint: 'Upbeat & hype' },
+];
 
 interface ProjectFormProps {
   form: GameInfo;
@@ -436,6 +444,35 @@ const ProjectForm: React.FC<ProjectFormProps> = ({
                         {pacing}
                     </button>
                 ))}
+            </div>
+          </div>
+
+          {/* Tone / Emotional Delivery */}
+          <div>
+            <label className="block text-sm font-bold text-gray-300 mb-2">Tone / Emotional Delivery</label>
+            <p className="text-xs text-gray-500 mb-2">
+                Matches vocal tone, facial expression, and emotion-matched start frame to your gameplay mood.
+            </p>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                {TONE_MODE_OPTIONS.map((opt) => {
+                    const active = (form.toneMode || 'auto') === opt.value;
+                    return (
+                        <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => setFieldValue('toneMode', opt.value)}
+                            disabled={isLoading}
+                            className={`px-3 py-2 rounded-lg text-left border transition-all ${
+                                active
+                                ? 'bg-google-blue/20 border-google-blue text-google-blue shadow-sm'
+                                : 'bg-[#2D2D2D] border-gray-600 text-gray-300 hover:border-gray-500 hover:text-white'
+                            }`}
+                        >
+                            <div className="text-xs font-bold">{opt.label}</div>
+                            <div className="text-[10px] opacity-75 mt-0.5 leading-tight">{opt.hint}</div>
+                        </button>
+                    );
+                })}
             </div>
           </div>
 

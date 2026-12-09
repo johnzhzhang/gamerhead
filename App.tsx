@@ -65,6 +65,7 @@ const GameHeads: React.FC<{
     videoFile: null,
     gamingDevice: 'PC', // Default
     dialoguePacking: 'Normal', // Default
+    toneMode: 'auto', // Default — match gameplay mood automatically
     additionalInstructions: '',
     targetAspectRatio: '16:9', // Default
     layoutType: 'classic-pip', // Default
@@ -182,7 +183,7 @@ const GameHeads: React.FC<{
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     form.title, form.url, form.cta, form.gamingDevice, form.dialoguePacking,
-    form.additionalInstructions, form.targetAspectRatio, form.layoutType,
+    form.toneMode, form.additionalInstructions, form.targetAspectRatio, form.layoutType,
     form.pipPlacement, form.stackedPlacement, form.searchGrounding,
     avatarConfig, result?.fullText, segments, exportRecords, hasSomethingWorthSaving,
     avatarImageGcsUri, avatarHistory, savedGameplayMeta,
@@ -307,9 +308,15 @@ const GameHeads: React.FC<{
       setSegments(prev => prev.map(seg => ({
         ...seg,
         videoUrl: undefined,
+        videoGcsUri: undefined,
         videoOptions: undefined,
+        videoOptionGcsUris: undefined,
+        videoOptionQcs: undefined,
+        videoOptionExtended: undefined,
         selectedOptionIndex: undefined,
-        generatedUsingPrevUrl: undefined
+        generatedUsingPrevUrl: undefined,
+        qc: undefined,
+        extended: undefined,
       })));
     }
   }, [generatedAvatarImage]);
@@ -441,13 +448,19 @@ const GameHeads: React.FC<{
           cachedData = { data: cachedVideo.data, mimeType: cachedVideo.mimeType };
       }
 
+      const avatarPromptText = [avatarConfig.appearance, avatarConfig.setting]
+        .map(s => (s || '').trim())
+        .filter(Boolean)
+        .join('. ');
+
       const scriptResult = await generateStreamerScript(
         form, 
         (msg, progress) => {
           setStatusMessage(msg);
           setUploadProgress(progress);
         },
-        cachedData
+        cachedData,
+        avatarPromptText
       );
       
       if (scriptResult.inlineData && form.videoFile && !cachedData) {
@@ -554,7 +567,7 @@ const GameHeads: React.FC<{
                     <h1 className="text-3xl font-black tracking-tight text-white flex items-baseline gap-1.5">
                         <span className="bg-clip-text text-transparent bg-gradient-to-r from-google-blue to-google-green">Gamer</span>
                         <span className="text-white">Heads</span>
-                        <span className="text-[10px] text-gray-500 font-bold ml-1 align-baseline uppercase tracking-wider">v1.8</span>
+                        <span className="text-[10px] text-gray-500 font-bold ml-1 align-baseline uppercase tracking-wider">v1.9</span>
                     </h1>
                     </div>
                     <p className="text-xs sm:text-sm text-gray-400 font-medium mt-1 text-center md:text-left hidden sm:block">
@@ -738,6 +751,7 @@ const GameHeads: React.FC<{
                             segments={segments}
                             setSegments={setSegments}
                             avatarImage={generatedAvatarImage}
+                            avatarImageGcsUri={avatarImageGcsUri}
                             avatarConfig={avatarConfig}
                             gameplayFile={form.videoFile} // Pass Original High-Quality File for Final Mix
                             layoutType={form.layoutType}
@@ -749,6 +763,8 @@ const GameHeads: React.FC<{
                             statusMessage={statusMessage}
                             externalError={error}
                             gamingDevice={form.gamingDevice}
+                            toneMode={form.toneMode || 'auto'}
+                            dialoguePacking={form.dialoguePacking}
                             onExportSaved={handleExportSaved}
                         />
                     ) : (

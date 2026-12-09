@@ -13,36 +13,57 @@ You are NOT a generic AI assistant. Match your emotional energy directly to the 
 CRITICAL PRONOUN RULE: Always use gender-neutral pronouns ('they' or 'them') when referring to the streamer in all descriptions and prompts. Do not use 'he', 'she', 'him', 'his', or 'her'.
 `;
 
+const PHONE_HINT_RE = /\b(phone|smartphone|mobile\s*phone|cell\s*phone|iphone|android\s*phone)\b|手机|手持手机|拿着手机|拿着电话/i;
+const OUTDOOR_OR_NON_DESK_RE = /\b(plaza|square|park|street|sidewalk|outdoor|outside|mall|cafe|coffee\s*shop|beach|garden|balcony|courtyard|rooftop|station|subway|bus|car|couch|sofa|bed|living\s*room|kitchen|standing)\b|广场|街头|大街|户外|室外|公园|商场|咖啡馆|咖啡厅|海边|阳台|站着|沙发|床上|客厅/i;
+
+const resolveClientEffectiveDevice = (gamingDevice?: string, text?: string): string => {
+    const dev = String(gamingDevice || '').trim();
+    const desc = String(text || '');
+    if (PHONE_HINT_RE.test(desc)) {
+        if (dev === 'Mobile (Horizontal)' || /\b(horizontal|landscape|two\s*hands|both\s*hands)\b|横屏|横着/i.test(desc)) {
+            return 'Mobile (Horizontal)';
+        }
+        return 'Mobile (Vertical)';
+    }
+    if (dev === 'PC' && OUTDOOR_OR_NON_DESK_RE.test(desc)) {
+        return 'Hands-free (No device)';
+    }
+    return dev;
+};
+
 const getStreamerRules = (dialoguePacking: DialoguePacking) => {
     let wordCountText = '';
     if (dialoguePacking === 'Slow') {
         wordCountText = `
-   - **4s Segment**: MUST BE strictly between 6 and 8 words (short everyday words).
-   - **6s Segment**: MUST BE strictly between 10 and 13 words.
-   - **8s Segment**: MUST BE strictly between 14 and 17 words.`;
+   - **4s Segment**: MUST BE strictly between 6 and 9 words.
+   - **6s Segment**: MUST BE strictly between 10 and 14 words.
+   - **8s Segment**: MUST BE strictly between 14 and 18 words.
+   - **9s–10s Segment**: MUST BE strictly between 16 and 23 words.`;
     } else if (dialoguePacking === 'Fast') {
         wordCountText = `
-   - **4s Segment**: MUST BE strictly between 8 and 10 words (short everyday words).
-   - **6s Segment**: MUST BE strictly between 13 and 16 words.
-   - **8s Segment**: MUST BE strictly between 18 and 21 words.`;
+   - **4s Segment**: MUST BE strictly between 8 and 11 words.
+   - **6s Segment**: MUST BE strictly between 13 and 17 words.
+   - **8s Segment**: MUST BE strictly between 18 and 23 words.
+   - **9s–10s Segment**: MUST BE strictly between 21 and 29 words.`;
     } else {
         wordCountText = `
-   - **4s Segment**: MUST BE strictly between 7 and 9 words (short everyday words).
-   - **6s Segment**: MUST BE strictly between 11 and 14 words.
-   - **8s Segment**: MUST BE strictly between 16 and 19 words.`;
+   - **4s Segment**: MUST BE strictly between 7 and 10 words.
+   - **6s Segment**: MUST BE strictly between 11 and 15 words.
+   - **8s Segment**: MUST BE strictly between 16 and 21 words.
+   - **9s–10s Segment**: MUST BE strictly between 18 and 26 words.`;
     }
 
     return `
 CRITICAL DURATION & PACING RULES:
-1. **TOTAL DURATION**: The sum of all segment durations MUST roughly match the length of the uploaded video.
+1. **TOTAL DURATION**: The sum of all segment durations MUST closely match the length of the uploaded video.
 2. **ROUNDING**: If the total video duration has milliseconds (e.g., 29.3s or 29.8s), ROUND UP the total target script duration to the nearest second (e.g., 30s) to ensure full coverage.
-3. **SEGMENTATION**: Break the script into chunks of exactly **4, 6, or 8** seconds.
+3. **SEGMENTATION**: Break the script into balanced shots between **4 and 10 seconds** (typically 7–10s each so dialogue flows smoothly without mid-sentence cuts or silent stalls).
 4. **STRICT WORD COUNT LIMITS**: The generated dialogue for each segment must strictly adhere to the following word count rules based on its duration (pacing is set to '${dialoguePacking}'):
 ${wordCountText}
-   - Count the words in your generated 'dialogue' for each segment and ensure they fall strictly inside these ranges so the streamer finishes speaking with at least 0.5s to spare (NEVER cut off mid-sentence).
+   - Count the words in your generated 'dialogue' for each segment and ensure they fall strictly inside these ranges so the streamer finishes speaking cleanly with ~0.5–1.0s to spare (NEVER cut off mid-sentence, NEVER finish so early that they pause or repeat phrases).
    - Prefer short, punchy words over long multi-syllable words.
    - EXCLUDE TONALITY DESCRIPTORS: Any vocal effects or tone descriptions written in brackets or parentheses (e.g., "[Worried and urgent]", "[Warm and relieved]") MUST NOT be counted towards the word count. Only count the actual spoken words.
-5. **TIMESTAMPS**: You must calculate the cumulative timestamp for each segment (e.g., "00:00", "00:06").
+5. **TIMESTAMPS**: You must calculate the cumulative timestamp for each segment (e.g., "00:00", "00:08").
 
 VISUAL DESCRIPTION RULES (CRITICAL FOR VIDEO GENERATION):
 1. **STREAMER ACTION**: Must be EXTREMELY DETAILED (Micro-Expression Level) and MUST match the emotional mood of the footage.
@@ -127,23 +148,25 @@ ${getStreamerRules(info.dialoguePacking)}
 // --- AVATAR GENERATION ---
 export const constructAvatarPrompt = (config: AvatarConfig): string => {
     const hasRef = !!config.referenceImage;
+    const combinedDesc = `${config.appearance || ''} ${config.setting || ''}`;
+    const effectiveDevice = resolveClientEffectiveDevice(config.gamingDevice, combinedDesc);
 
     let deviceInstruction = '';
     let gazeInstruction = `- Gaze: Streamer is looking slightly DOWN (at the monitor/phone), NOT directly into the lens.`;
     let negativeExtra = '';
 
-    if (config.gamingDevice) {
-        if (config.gamingDevice === 'Mobile (Vertical)') {
+    if (effectiveDevice) {
+        if (effectiveDevice === 'Mobile (Vertical)') {
             deviceInstruction = `\n- Action: Streamer is holding and playing a mobile phone vertically (portrait mode) facing themselves. CRITICAL: ONLY the plain back of the phone is visible to the camera — the phone screen is turned completely away from the lens and NEVER visible.`;
             negativeExtra = `, visible phone screen, phone screen facing camera, selfie screen, game UI on phone`;
-        } else if (config.gamingDevice === 'Mobile (Horizontal)') {
+        } else if (effectiveDevice === 'Mobile (Horizontal)') {
             deviceInstruction = `\n- Action: Streamer is holding and playing a mobile phone horizontally (landscape mode) with both hands facing themselves. CRITICAL: ONLY the plain back of the phone is visible to the camera — the phone screen is turned completely away from the lens and NEVER visible.`;
             negativeExtra = `, visible phone screen, phone screen facing camera, selfie screen, game UI on phone`;
-        } else if (config.gamingDevice === 'PC') {
+        } else if (effectiveDevice === 'PC') {
             deviceInstruction = `\n- Action: Streamer is using a keyboard and mouse on a desk.`;
-        } else if (config.gamingDevice === 'Console') {
+        } else if (effectiveDevice === 'Console') {
             deviceInstruction = `\n- Action: Streamer is holding and playing with a game controller.`;
-        } else if (config.gamingDevice === 'Hands-free (No device)') {
+        } else if (effectiveDevice === 'Hands-free (No device)') {
             deviceInstruction = `\n- Action: Streamer is completely hands-free. Arms are visible but NOT holding or interacting with any devices. There should be NO device, monitor, or hardware in between them and the camera.`;
             gazeInstruction = `- Gaze: Streamer is looking DIRECTLY into the camera lens.`;
             negativeExtra = `, keyboard, mouse, computer, PC, laptop, monitor, monitors, desktop setup, gaming PC, controller, gamepad, phone, mobile device, equipment blocking view`;
@@ -204,7 +227,7 @@ NEGATIVE PROMPT (DO NOT INCLUDE):
 // --- VEO SCRIPT ANALYSIS ---
 export const constructVeoAnalysisPrompt = (script: string): string => {
     return `
-You are a video production assistant. Analyze the following streamer script and convert it into a structured list of video segments for Veo generation.
+You are a video production assistant. Analyze the following streamer script and convert it into a structured list of video segments.
 
 SCRIPT TO ANALYZE:
 ---
@@ -216,23 +239,25 @@ Return a valid JSON array (no markdown, no code fences, raw JSON only) where eac
 - "id": sequential integer starting at 1
 - "startTime": timestamp string "MM:SS" (e.g. "00:00")
 - "endTime": timestamp string "MM:SS" for when this segment ends
-- "duration": integer, MUST be exactly 4, 6, or 8 (choose the value closest to the actual segment length)
+- "duration": integer between 3 and 10 seconds (choose the value closest to the actual segment length)
+- "sceneMood": one of "dramatic_sad", "urgent_crisis", "tense_suspense", "cozy_warm", "exciting_hype", "funny_playful", "relieved_hopeful"
+- "vocalTone": short description of vocal delivery matching the sceneMood
+- "facialExpression": short description of facial expression matching the sceneMood
 - "prompt": a detailed visual description of the streamer's physical actions and expressions (NO game/screen references — pure human body language and facial expressions)
 - "dialogue": the exact spoken words for this segment (empty string "" if silent)
 
 CRITICAL RULES:
-1. Every segment duration must be 4, 6, or 8 — no other values allowed.
+1. Every segment duration must be an integer between 3 and 10 seconds.
 2. The "prompt" must describe ONLY the streamer's physical appearance (facial expressions, body language, gestures). NEVER mention what is on-screen or in the game.
-3. Use the STREAMER_RULES from the original script to infer expressions if not explicit.
-4. Total durations should sum to match the full script length.
-5. Output ONLY the raw JSON array. No explanations, no markdown.
+3. Total durations should sum to match the full script length.
+4. Output ONLY the raw JSON array. No explanations, no markdown.
 
 Example output format:
-[{"id":1,"startTime":"00:00","endTime":"00:06","duration":6,"prompt":"Streamer leans forward, eyes wide open, jaw slightly dropped in surprise, gripping the controller tightly with both hands.","dialogue":"Oh no way, this is insane!"},{"id":2,"startTime":"00:06","endTime":"00:10","duration":4,"prompt":"Streamer grins broadly, eyebrows raised, nodding head slowly with excitement.","dialogue":"Let's go!"}]
+[{"id":1,"startTime":"00:00","endTime":"00:08","duration":8,"sceneMood":"exciting_hype","vocalTone":"genuinely shocked, focused","facialExpression":"eyes wide open, eyebrows raised","prompt":"Streamer leans forward, eyes wide open, jaw slightly dropped in surprise, holding the device steadily.","dialogue":"Oh no way, I did not expect that twist at all!"}]
 `;
 };
 
-// --- VEO GENERATION (VIDEO CLIPS) ---
+// --- VIDEO GENERATION (FALLBACK CLIENT TEMPLATE — SERVER USES lib/prompts.js) ---
 export const constructVeoGenerationPrompt = (
     visualPrompt: string,
     dialogue: string,
@@ -240,44 +265,43 @@ export const constructVeoGenerationPrompt = (
     gamingDevice?: string
 ): string => {
     const hasDialogue = dialogue && dialogue.trim().length > 0;
+    const effectiveDevice = resolveClientEffectiveDevice(gamingDevice, visualPrompt);
 
-    // Audio instruction
-    // Veo 3.1 can interpret bracketed instructions in the dialogue string itself.
     const audioPrompt = hasDialogue
-        ? `Streamer says: "${dialogue}". Lip sync matches speech.`
+        ? `Speak the following line ONCE verbatim from start to finish in one smooth continuous pass, with steady natural pacing and accurate lip sync — NEVER stall mid-sentence, NEVER pause for more than 0.4s between clauses, and NEVER repeat any words or phrases; once finished, keep mouth closed with a natural reaction until the clip ends: "${dialogue}"`
         : `Streamer is silent. Mouth closed.`;
 
     let deviceNegatives = '';
     let deviceStablity = '';
-    let gazeVideoInstruction = '3. STREAMER GAZE: Eyes stay focused on the monitor/mobile phone (below camera).';
+    let gazeVideoInstruction = '3. STREAMER GAZE: Eyes stay focused on the device or naturally alternate toward the camera.';
 
-    if (gamingDevice === 'Hands-free (No device)') {
+    if (effectiveDevice === 'Hands-free (No device)') {
         deviceNegatives = ' No controllers. No keyboard. No mouse. No PC. No laptop. No monitor. No monitors. No desktop setup. No gaming PC. No phone. Streamer hands are completely empty and free. No equipment blocking view.';
         deviceStablity = '8. HANDS FREE: STREAMER DOES NOT HOLD OR TOUCH ANY DEVICE. NO DEVICES BETWEEN STREAMER AND CAMERA.';
         gazeVideoInstruction = '3. STREAMER GAZE: Streamer looks DIRECTLY into the camera lens.';
-    } else if (gamingDevice === 'PC') {
+    } else if (effectiveDevice === 'PC') {
         deviceNegatives = ' No controllers, no gamepad, no mobile phones, no handheld devices.';
         deviceStablity = '8. PC GAMEPLAY: Streamer interacts with a keyboard and mouse on a desk. They do not hold any game controllers or phones.';
-    } else if (gamingDevice === 'Console') {
+    } else if (effectiveDevice === 'Console') {
         deviceNegatives = ' No mobile phones, no keyboard, no mouse, no desk blocking the view.';
         deviceStablity = '8. CONSOLE GAMEPLAY: Streamer holds a standard game controller (gamepad) with both hands.';
-    } else if (gamingDevice === 'Mobile (Vertical)') {
+    } else if (effectiveDevice === 'Mobile (Vertical)') {
         deviceNegatives = ' No game controllers, no keyboards, no mouse, no visible phone screen facing camera.';
         deviceStablity = '8. MOBILE VERTICAL: Streamer holds phone VERTICALLY (Portrait) facing ONLY themselves. ONLY the plain back of the phone is visible to the camera — NEVER turn, tilt, or show the phone screen toward the lens. Maintain steady hand/phone posture.';
-    } else if (gamingDevice === 'Mobile (Horizontal)') {
+    } else if (effectiveDevice === 'Mobile (Horizontal)') {
         deviceNegatives = ' No game controllers, no keyboards, no mouse, no visible phone screen facing camera.';
         deviceStablity = '8. MOBILE HORIZONTAL: Streamer holds phone HORIZONTALLY (Landscape) with both hands facing ONLY themselves. ONLY the plain back of the phone is visible to the camera — NEVER turn, tilt, or show the phone screen toward the lens. Maintain steady hand/phone posture.';
     }
 
     return `
-    IMAGE-TO-VIDEO GENERATION — REAL-WORLD WEBCAM FOOTAGE ONLY.
+    IMAGE-TO-VIDEO GENERATION — REAL-WORLD LIVE-ACTION FOOTAGE ONLY.
 
     STRICT TECHNICAL CONSTRAINTS (MUST FOLLOW):
     1. CAMERA: **TRIPOD SHOT**. LOCKED OFF. ABSOLUTELY NO CAMERA MOVEMENT. NO ZOOM. NO PAN. NO TILT.
-    2. SHOT CONTINUITY: Single continuous take. No cuts.
+    2. SHOT CONTINUITY: Single continuous take. No cuts. Preserve the exact background, lighting, clothing, and framing from the starting image.
     ${gazeVideoInstruction}
-    4. ZERO OVERLAYS OR UI: Pure real-world person on webcam ONLY. ABSOLUTELY NO on-screen text, NO subtitles, NO URLs, NO website links, NO download buttons, NO ad popups, NO game cards, NO HUD, NO banners, NO floating graphics, NO watermarks.
-    5. AUDIO & SPEECH TIMING: ${hasDialogue ? `Clean natural spoken human voice ONLY with accurate lip sync. Finish the entire line cleanly with at least 0.5 seconds of quiet visual reaction remaining before the ${durationSeconds}s clip ends (never cut off mid-word).` : 'Silence.'} NO MUSIC. NO SFX.
+    4. ZERO OVERLAYS OR UI: Pure real-world person ONLY. ABSOLUTELY NO on-screen text, NO subtitles, NO URLs, NO website links, NO download buttons, NO ad popups, NO game cards, NO HUD, NO banners, NO floating graphics, NO watermarks.
+    5. AUDIO & SPEECH TIMING: ${hasDialogue ? `Clean natural spoken human voice ONLY with accurate lip sync. Deliver the ENTIRE line ONCE in one continuous pass with steady pacing — NEVER freeze or pause mid-sentence, NEVER repeat phrases. Finish cleanly with ~0.5 seconds of quiet visual reaction (mouth closed) before the ${durationSeconds}s clip ends (never cut off mid-word).` : 'Silence.'} NO MUSIC. NO SFX.
     6. DURATION: Exactly ${durationSeconds} seconds.
     7. NEGATIVE PROMPT: No gameplay footage. No video game UI. No HUD. No download buttons, popups, banners, or URL bars. No CGI characters next to streamer. No music. No SFX. No camera movements. No scene cuts. No graphics or animations. No camera zoom, no camera panning, no camera tilting, no dolly shots, no crane shots, no tracking shots, no focus pulls.${deviceNegatives}
     ${deviceStablity}

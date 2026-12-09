@@ -96,6 +96,17 @@ import {
 } from './lib/compose.js';
 import { buildSubtitleAss } from './lib/subtitles.js';
 import { validateDownloadVideoUri, extractVeoVideoPayload } from './lib/security.js';
+import {
+    clampShotDuration,
+    normalizeScriptSegments,
+    formatScriptFullText,
+    canUseStudioExtend,
+    VIDEO_JOB_UNINDEXED_FIELDS,
+    serializeVideoJobContext,
+    hydrateVideoJobContext,
+    decideStudioQcOutcome,
+    finalizeFromPriorCandidates,
+} from './lib/studio.js';
 
 const require = createRequire(import.meta.url);
 const multer = require('multer');
@@ -308,12 +319,18 @@ app.get('/api/health', (req, res) => {
 
 // Public config endpoint — returns non-secret settings needed by the frontend
 app.get('/api/config', (req, res) => {
-    // Model ids are non-secret and let the client display/log what actually runs.
+    // Model ids and quality-gate defaults are non-secret and keep Studio
+    // aligned with the server's Autopilot pipeline settings.
     res.json({
         googleClientId: GOOGLE_CLIENT_ID || null,
         scriptModel: GEMINI_SCRIPT_MODEL,
         avatarModel: AVATAR_IMAGE_MODEL,
         videoModel: VIDEO_MODEL_DEFAULT,
+        maxClipSeconds: AUTOPILOT_MAX_CLIP_SECONDS,
+        qcEnabled: AUTOPILOT_QC_ENABLED,
+        qcMaxRetries: AUTOPILOT_QC_MAX_RETRIES,
+        seamlessContinuityDefault: AUTOPILOT_CONTINUITY_ENABLED,
+        moodStartFrameDefault: AUTOPILOT_MOOD_STARTFRAME_ENABLED,
     });
 });
 
@@ -1387,15 +1404,118 @@ const extractGeneratedImagePart = (response) => {
     return anyImages.length ? anyImages[anyImages.length - 1] : null;
 };
 
+/**
+ * Shared two-sided speech budget gate (used by both Interactive Studio and
+ * Autopilot). Checks word + syllable + CJK density per shot and runs up to 2
+ * fast LOW-thinking rewrite passes on ONLY violating shots so clips neither
+ * cut off mid-sentence nor finish too early with silent stalls/repeats.
+ */
+const runDialogueFitGate = async (ai, segments, pacing = 'Normal', logTag = '[Script]') => {
+    let fitted = segments;
+    for (let pass = 1; pass <= 2; pass += 1) {
+        const fit = checkDialogueFit(fitted, pacing);
+        if (fit.ok) break;
+        console.log(
+            `${logTag} dialogue outside target range (pass ${pass}): `
+            + fit.violations.map((v) => `shot ${v.id}: ${v.reason}`).join('; ')
+        );
+        try {
+            const tightenResp = await ai.models.generateContent({
+                model: GEMINI_SCRIPT_MODEL,
+                contents: [{ role: 'user', parts: [{ text: buildTightenDialoguePrompt(fitted, fit.violations, pacing) }] }],
+                config: {
+                    ...scriptThinkingConfig(GEMINI_SCRIPT_MODEL, 'LOW'),
+                    systemInstruction: 'You adjust spoken video dialogue to land strictly inside the target min-max word and syllable budget (neither cut off nor leaving silent stalls) while keeping the exact emotional mood and call to action. Return JSON only.',
+                    responseMimeType: 'application/json',
+                    responseSchema: {
+                        type: Type.ARRAY,
+                        items: {
+                            type: Type.OBJECT,
+                            properties: {
+                                id: { type: Type.INTEGER },
+                                dialogue: { type: Type.STRING },
+                            },
+                            required: ['id', 'dialogue'],
+                        },
+                    },
+                },
+            });
+            const rewrites = JSON.parse(tightenResp.text || '[]');
+            if (Array.isArray(rewrites) && rewrites.length) {
+                const byId = new Map(rewrites.map((r) => [Number(r.id), String(r.dialogue || '').trim()]));
+                fitted = fitted.map((seg) => {
+                    const next = byId.get(seg.id);
+                    return next ? { ...seg, dialogue: next.slice(0, 1000) } : seg;
+                });
+            }
+        } catch (tightenErr) {
+            console.warn(`${logTag} dialogue tightening failed:`, tightenErr.message);
+            break;
+        }
+    }
+    return fitted;
+};
+
 // POST /api/gemini/generate-script
-// Body: { prompt: string, inlineData?: { data: string, mimeType: string }, videoMimeType?: string, searchGrounding?: boolean, gameUrl?: string }
+// Body: { prompt?: string, gameInfo?: object, avatarPrompt?: string, inlineData?: { data: string, mimeType: string }, videoMimeType?: string, searchGrounding?: boolean, gameUrl?: string }
 apiRouter.post('/gemini/generate-script', async (req, res) => {
-    const { prompt, inlineData, videoMimeType, searchGrounding, gameUrl } = req.body;
-    if (!prompt) return res.status(400).json({ error: 'prompt is required' });
+    const { prompt, gameInfo, avatarPrompt, inlineData, videoMimeType, searchGrounding, gameUrl } = req.body;
+    if (!prompt && !gameInfo) return res.status(400).json({ error: 'prompt or gameInfo is required' });
 
     try {
         const ai = getVertexAIGlobalClient();
-        const parts = [{ text: prompt }];
+        const isVeoPrimary = !isInteractionsModel(VIDEO_MODEL_DEFAULT);
+        const maxShot = AUTOPILOT_MAX_CLIP_SECONDS;
+        const minShot = isVeoPrimary ? 4 : 3;
+        const step = isVeoPrimary ? 2 : 1;
+
+        let effectivePrompt = prompt || '';
+        let shotPlan = null;
+        let targetSeconds = null;
+        let pacing = 'Normal';
+        let gamingDevice = '';
+        let resolvedAvatarPrompt = String(avatarPrompt || '');
+        let useSearchGrounding = Boolean(searchGrounding);
+
+        if (gameInfo && typeof gameInfo === 'object') {
+            pacing = ['Slow', 'Normal', 'Fast'].includes(gameInfo.dialoguePacking)
+                ? gameInfo.dialoguePacking
+                : 'Normal';
+            const toneMode = TONE_MODES.includes(gameInfo.toneMode) ? gameInfo.toneMode : 'auto';
+            gamingDevice = String(gameInfo.gamingDevice || 'PC');
+            useSearchGrounding = Boolean(gameInfo.searchGrounding ?? searchGrounding);
+            const videoSecs = Number(gameInfo.videoDurationSeconds) || 0;
+            const plannedDurations = videoSecs > 0
+                ? planShotDurations(videoSecs, { maxShot, minShot, step })
+                : (isVeoPrimary ? [8, 6] : [Math.min(10, maxShot)]);
+            shotPlan = buildShotPlan(plannedDurations, pacing);
+            targetSeconds = plannedDurations.reduce((a, b) => a + b, 0);
+
+            effectivePrompt = buildAutopilotScriptPrompt({
+                brief: {
+                    gameTitle: String(gameInfo.title || 'Game'),
+                    gameUrl: String(gameInfo.url || gameUrl || ''),
+                    cta: String(gameInfo.cta || ''),
+                    additionalInstructions: String(gameInfo.additionalInstructions || ''),
+                    searchGrounding: useSearchGrounding,
+                },
+                spec: {
+                    gamingDevice,
+                    dialoguePacing: pacing,
+                    toneMode,
+                    avatarPrompt: resolvedAvatarPrompt,
+                    layoutType: gameInfo.layoutType || 'classic-pip',
+                },
+                shotPlan,
+                angleIdx: 0,
+            });
+            console.log(
+                `[Studio] generate-script planned ${plannedDurations.join('+')}s = ${targetSeconds}s `
+                + `(video=${videoSecs ? videoSecs.toFixed(1) + 's' : 'unknown'}, pacing=${pacing}, tone=${toneMode})`
+            );
+        }
+
+        const parts = [{ text: effectivePrompt }];
         if (inlineData) parts.push({ inlineData });
 
         const response = await ai.models.generateContent({
@@ -1403,7 +1523,9 @@ apiRouter.post('/gemini/generate-script', async (req, res) => {
             contents: [{ role: 'user', parts }],
             config: {
                 ...scriptThinkingConfig(GEMINI_SCRIPT_MODEL, 'MEDIUM'),
-                systemInstruction: 'You are an expert content creator scriptwriter. You must strictly adhere to the provided pacing and word count rules (ranges per segment duration) to generate the script.',
+                systemInstruction: 'You are an expert gaming ad scriptwriter and emotional director. '
+                    + 'Strictly follow the exact shot schedule, word and syllable limits, emotional matching, '
+                    + 'and anti-hallucination visual rules.',
                 responseMimeType: 'application/json',
                 responseSchema: {
                     type: Type.ARRAY,
@@ -1414,28 +1536,42 @@ apiRouter.post('/gemini/generate-script', async (req, res) => {
                             startTime: { type: Type.STRING },
                             endTime: { type: Type.STRING },
                             duration: { type: Type.INTEGER },
+                            sceneMood: { type: Type.STRING, enum: SCENE_MOODS },
+                            vocalTone: { type: Type.STRING },
+                            facialExpression: { type: Type.STRING },
                             prompt: { type: Type.STRING },
-                            dialogue: { type: Type.STRING }
+                            dialogue: { type: Type.STRING },
                         },
-                        required: ['id', 'startTime', 'endTime', 'duration', 'prompt', 'dialogue']
-                    }
+                        required: gameInfo
+                            ? ['id', 'startTime', 'endTime', 'duration', 'sceneMood', 'vocalTone', 'facialExpression', 'prompt', 'dialogue']
+                            : ['id', 'startTime', 'endTime', 'duration', 'prompt', 'dialogue'],
+                    },
                 },
-                tools: searchGrounding ? [{ googleSearch: {} }] : undefined
-            }
+                tools: useSearchGrounding ? [{ googleSearch: {} }] : undefined,
+            },
         });
 
         const rawSegments = JSON.parse(response.text || '[]');
-        const validatedSegments = rawSegments.map(seg => {
-            let d = seg.duration;
-            if (d <= 4) d = 4;
-            else if (d <= 6) d = 6;
-            else d = 8;
-            return { ...seg, duration: d, prompt: sanitizeActionPrompt(seg.prompt) };
+        let validatedSegments = normalizeScriptSegments(rawSegments, {
+            shotPlan,
+            targetSeconds,
+            minShot,
+            maxShot,
+            step,
+            gamingDevice,
+            avatarPrompt: resolvedAvatarPrompt,
         });
+        if (!validatedSegments.length) {
+            return res.status(500).json({ error: 'Script model returned no usable shots.' });
+        }
 
-        const fullText = validatedSegments.map(s =>
-            `[${s.startTime}]\n[Duration: ${s.duration}s]\n[Streamer Action: ${s.prompt}]\n[Streamer Dialogue: ${s.dialogue || '(No Dialogue)'}]\n`
-        ).join('\n');
+        // Run the exact same two-sided speech budget gate as Autopilot when
+        // structured gameInfo is supplied (so clips never cut off or stall).
+        if (gameInfo) {
+            validatedSegments = await runDialogueFitGate(ai, validatedSegments, pacing, '[Studio]');
+        }
+
+        const fullText = formatScriptFullText(validatedSegments);
 
         const groundingUrls = [];
         if (response.candidates?.[0]?.groundingMetadata?.groundingChunks) {
@@ -1452,13 +1588,18 @@ apiRouter.post('/gemini/generate-script', async (req, res) => {
 });
 
 // POST /api/gemini/analyze-script
-// Body: { prompt: string }
+// Body: { prompt: string, gamingDevice?: string, avatarPrompt?: string }
 apiRouter.post('/gemini/analyze-script', async (req, res) => {
-    const { prompt } = req.body;
+    const { prompt, gamingDevice, avatarPrompt } = req.body;
     if (!prompt) return res.status(400).json({ error: 'prompt is required' });
 
     try {
         const ai = getVertexAIGlobalClient();
+        const isVeoPrimary = !isInteractionsModel(VIDEO_MODEL_DEFAULT);
+        const maxShot = AUTOPILOT_MAX_CLIP_SECONDS;
+        const minShot = isVeoPrimary ? 4 : 3;
+        const step = isVeoPrimary ? 2 : 1;
+
         const response = await ai.models.generateContent({
             model: GEMINI_SCRIPT_MODEL,
             contents: prompt,
@@ -1474,22 +1615,25 @@ apiRouter.post('/gemini/analyze-script', async (req, res) => {
                             startTime: { type: Type.STRING },
                             endTime: { type: Type.STRING },
                             duration: { type: Type.INTEGER },
+                            sceneMood: { type: Type.STRING, enum: SCENE_MOODS },
+                            vocalTone: { type: Type.STRING },
+                            facialExpression: { type: Type.STRING },
                             prompt: { type: Type.STRING },
-                            dialogue: { type: Type.STRING }
+                            dialogue: { type: Type.STRING },
                         },
-                        required: ['id', 'startTime', 'endTime', 'duration', 'prompt', 'dialogue']
-                    }
-                }
-            }
+                        required: ['id', 'startTime', 'endTime', 'duration', 'prompt', 'dialogue'],
+                    },
+                },
+            },
         });
 
         const rawSegments = JSON.parse(response.text || '[]');
-        const validatedSegments = rawSegments.map(seg => {
-            let d = seg.duration;
-            if (d <= 4) d = 4;
-            else if (d <= 6) d = 6;
-            else d = 8;
-            return { ...seg, duration: d, prompt: sanitizeActionPrompt(seg.prompt) };
+        const validatedSegments = normalizeScriptSegments(rawSegments, {
+            minShot,
+            maxShot,
+            step,
+            gamingDevice: gamingDevice || '',
+            avatarPrompt: avatarPrompt || '',
         });
 
         res.json(validatedSegments);
@@ -1500,7 +1644,7 @@ apiRouter.post('/gemini/analyze-script', async (req, res) => {
 });
 
 // POST /api/gemini/generate-avatar
-// Body: { prompt: string, model: string, aspectRatio: string, referenceImageData?: string, referenceImageMime?: string }
+// Body: { prompt?: string, avatarSpec?: { appearance, setting, gamingDevice, removeBackground, hasReference }, model?: string, aspectRatio?: string, referenceImageData?: string, referenceImageMime?: string, removeBackground?: boolean }
 // How many times to re-roll an avatar that came back without a usable green
 // screen. The model does not reliably honour the instruction, and an avatar with a
 // real background would be punched full of holes by the key — so this is checked
@@ -1508,13 +1652,14 @@ apiRouter.post('/gemini/analyze-script', async (req, res) => {
 const GREENSCREEN_RETRIES = Number(process.env.GREENSCREEN_RETRIES ?? 2);
 
 apiRouter.post('/gemini/generate-avatar', async (req, res) => {
-    const { prompt, model, aspectRatio, referenceImageData, referenceImageMime, removeBackground } = req.body;
-    if (!prompt) return res.status(400).json({ error: 'prompt is required' });
+    const { prompt, avatarSpec, model, aspectRatio, referenceImageData, referenceImageMime, removeBackground } = req.body;
+    if (!prompt && !avatarSpec) return res.status(400).json({ error: 'prompt or avatarSpec is required' });
 
     try {
         const ai = getVertexAIGlobalClient();   // Image model requires global endpoint
         const resolvedModel = model || AVATAR_IMAGE_MODEL;
-        console.log(`[Gemini] Avatar model: ${resolvedModel} (global endpoint)`);
+        const effectiveRemoveBg = Boolean(avatarSpec?.removeBackground ?? removeBackground);
+        console.log(`[Gemini] Avatar model: ${resolvedModel} (global endpoint, unified=${Boolean(avatarSpec)})`);
 
         // Background removal needs a real green screen. The model does not honour
         // the instruction every time, and an avatar with an actual background would
@@ -1523,12 +1668,31 @@ apiRouter.post('/gemini/generate-avatar', async (req, res) => {
         let chosen = null;
         let chosenGreenCheck = null;
         let bestFallback = null;
-        const attempts = removeBackground ? 1 + GREENSCREEN_RETRIES : 1;
+        const attempts = effectiveRemoveBg ? 1 + GREENSCREEN_RETRIES : 1;
         for (let attempt = 1; attempt <= attempts; attempt += 1) {
-            const retryEmphasis = removeBackground && attempt > 1
-                ? '\n\nRETRY EMPHASIS: Fill 100% of the background behind the person with flat, solid, evenly lit chroma-key green (#00FF00). Remove all furniture, walls, lighting gradients, and shadows.'
-                : '';
-            const parts = [{ text: `${prompt}${retryEmphasis}` }];
+            let attemptPrompt;
+            if (avatarSpec && typeof avatarSpec === 'object') {
+                const combinedDesc = effectiveRemoveBg
+                    ? String(avatarSpec.appearance || '').trim()
+                    : [avatarSpec.appearance, avatarSpec.setting]
+                        .map((s) => String(s || '').trim())
+                        .filter(Boolean)
+                        .join('. ');
+                attemptPrompt = buildAvatarPrompt({
+                    userPrompt: combinedDesc || String(prompt || ''),
+                    gamingDevice: avatarSpec.gamingDevice || '',
+                    removeBackground: effectiveRemoveBg,
+                    hasReference: Boolean(avatarSpec.hasReference || referenceImageData),
+                    retryAttempt: attempt - 1,
+                });
+            } else {
+                const retryEmphasis = effectiveRemoveBg && attempt > 1
+                    ? '\n\nRETRY EMPHASIS: Fill 100% of the background behind the person with flat, solid, evenly lit chroma-key green (#00FF00). Remove all furniture, walls, lighting gradients, and shadows.'
+                    : '';
+                attemptPrompt = `${prompt}${retryEmphasis}`;
+            }
+
+            const parts = [{ text: attemptPrompt }];
             if (referenceImageData) {
                 parts.push({ inlineData: { mimeType: referenceImageMime || 'image/png', data: referenceImageData } });
             }
@@ -1542,7 +1706,7 @@ apiRouter.post('/gemini/generate-avatar', async (req, res) => {
             const part = extractGeneratedImagePart(response);
             if (!part) continue;
 
-            if (!removeBackground) { chosen = part; break; }
+            if (!effectiveRemoveBg) { chosen = part; break; }
 
             let greenCheck = null;
             try {
@@ -1585,7 +1749,7 @@ apiRouter.post('/gemini/generate-avatar', async (req, res) => {
             return res.json({
                 imageData,
                 gcsUri,
-                ...(removeBackground ? {
+                ...(effectiveRemoveBg ? {
                     greenScreen: chosenGreenCheck
                         ? { ok: chosenGreenCheck.isGreenScreen, fraction: chosenGreenCheck.fraction }
                         : null,
@@ -1596,6 +1760,103 @@ apiRouter.post('/gemini/generate-avatar', async (req, res) => {
     } catch (err) {
         console.error('[Gemini] generate-avatar error:', err);
         res.status(500).json({ error: err.message });
+    }
+});
+
+// POST /api/gemini/mood-start-frame
+// Body: { avatarGcsUri?: string, avatarBase64?: string, avatarPrompt?: string, gamingDevice?: string, aspectRatio?: string, removeBackground?: boolean }
+// Generates a same-person serious/concerned start frame via Nano Banana 3 for
+// empathetic/tragic/urgent shots in Interactive Studio (matching Autopilot v1.8).
+apiRouter.post('/gemini/mood-start-frame', async (req, res) => {
+    const { avatarGcsUri, avatarBase64, avatarPrompt, gamingDevice, aspectRatio, removeBackground } = req.body || {};
+    if (!avatarGcsUri && !avatarBase64) {
+        return res.status(400).json({ error: 'avatarGcsUri or avatarBase64 is required' });
+    }
+
+    try {
+        let base64;
+        let mimeType;
+        if (avatarGcsUri) {
+            const parsed = parseOwnBucketUri(avatarGcsUri, GCS_BUCKET_NAME);
+            if (!parsed.ok) {
+                return res.status(403).json({ error: 'avatarGcsUri is outside the configured application bucket.' });
+            }
+            base64 = await gcsObjectToBase64(avatarGcsUri);
+            mimeType = imageMimeFromUri(avatarGcsUri);
+        } else {
+            const parsedImg = parseDataUrlImage(avatarBase64);
+            base64 = parsedImg.base64;
+            mimeType = parsedImg.mimeType;
+        }
+
+        const ai = getVertexAIGlobalClient();
+        const ratio = aspectRatio === '9:16' ? '9:16' : '16:9';
+        const effectiveRemoveBg = Boolean(removeBackground);
+        const attempts = effectiveRemoveBg ? 1 + GREENSCREEN_RETRIES : 1;
+        let chosen = null;
+        let bestFallback = null;
+
+        for (let attempt = 1; attempt <= attempts; attempt += 1) {
+            const promptText = buildMoodStartFramePrompt({
+                userPrompt: String(avatarPrompt || ''),
+                gamingDevice: String(gamingDevice || ''),
+                removeBackground: effectiveRemoveBg,
+                retryAttempt: attempt - 1,
+            });
+            const response = await ai.models.generateContent({
+                model: AVATAR_IMAGE_MODEL,
+                contents: [{
+                    role: 'user',
+                    parts: [
+                        { text: promptText },
+                        { inlineData: { mimeType, data: base64 } },
+                    ],
+                }],
+                config: avatarModelConfig({ modelId: AVATAR_IMAGE_MODEL, aspectRatio: ratio, attempt }),
+            });
+            const part = extractGeneratedImagePart(response);
+            if (!part) continue;
+            if (!effectiveRemoveBg) { chosen = part; break; }
+
+            let greenCheck = null;
+            try {
+                greenCheck = await measureGreenScreenImage(Buffer.from(part.inlineData.data, 'base64'));
+            } catch (err) {
+                console.warn('[Studio] mood start frame green-screen check failed:', err.message);
+            }
+            if (!greenCheck || greenCheck.isGreenScreen) {
+                chosen = part;
+                break;
+            }
+            if (!bestFallback || greenCheck.fraction > (bestFallback.greenCheck?.fraction ?? -1)) {
+                bestFallback = { part, greenCheck };
+            }
+        }
+
+        if (!chosen && bestFallback) chosen = bestFallback.part;
+        if (!chosen) return res.status(500).json({ error: 'Mood start frame generation returned no image' });
+
+        const outMime = chosen.inlineData.mimeType || 'image/jpeg';
+        const imageData = `data:${outMime};base64,${chosen.inlineData.data}`;
+        const gcsUri = await uploadImageToBucket({
+            base64: chosen.inlineData.data,
+            mimeType: outMime,
+            label: 'studio-mood-serious',
+        });
+
+        recordGenerationLog({
+            userEmail: req.userEmail || null,
+            userId: req.userEmail || req.headers['x-gh-user-id'] || 'unknown',
+            type: 'image',
+            model: AVATAR_IMAGE_MODEL,
+            status: 'success',
+            meta: { source: 'studio-mood', aspectRatio: ratio, gcsUri },
+        }).catch(() => {});
+
+        return res.json({ imageData, gcsUri });
+    } catch (err) {
+        console.error('[Gemini] mood-start-frame error:', err);
+        return res.status(500).json({ error: err.message });
     }
 });
 
@@ -1714,24 +1975,15 @@ const VIDEO_BLOCK_RETRIES = Number(process.env.VIDEO_BLOCK_RETRIES ?? 2);
 
 const saveVideoJob = async (handle, ctx) => {
     const db = getDb();
-    if (!db) return; // best-effort; without it, retry just won't fire
+    if (!db) return; // best-effort; without it, retry/QC state just won't persist
     try {
         await db.save({
             key: db.key([VIDEO_JOB_KIND, handle]),
-            data: {
-                prompt: ctx.prompt,
-                frameUri: ctx.frameUri || null,
-                ratio: ctx.ratio,
-                secs: ctx.secs,
-                wantedResolution: ctx.wantedResolution,
-                durationSeconds: ctx.durationSeconds ?? null,
-                blockRetries: ctx.blockRetries || 0,
-                createdAt: new Date(),
-            },
-            excludeFromIndexes: ['prompt'],
+            data: serializeVideoJobContext(ctx),
+            excludeFromIndexes: VIDEO_JOB_UNINDEXED_FIELDS,
         });
     } catch (err) {
-        console.warn('[VideoJob] save failed (retry disabled for this job):', err.message);
+        console.warn('[VideoJob] save failed (retry/QC disabled for this job):', err.message);
     }
 };
 
@@ -1740,11 +1992,31 @@ const loadVideoJob = async (handle) => {
     if (!db) return null;
     try {
         const [entity] = await db.get(db.key([VIDEO_JOB_KIND, handle]));
-        return entity || null;
+        return hydrateVideoJobContext(entity);
     } catch (err) {
         console.warn('[VideoJob] load failed:', err.message);
         return null;
     }
+};
+
+/**
+ * Construct the video prompt for a Studio VideoJob context. When a structured
+ * `segment` is present, builds the exact same unified prompt Autopilot uses;
+ * legacy callers without `segment` keep their raw `ctx.prompt`.
+ */
+const buildStudioPromptForContext = (ctx, { softened = false, isExtension = ctx.isExtension } = {}) => {
+    if (ctx.segment) {
+        return buildClipVideoPrompt({
+            segment: ctx.segment,
+            gamingDevice: ctx.gamingDevice || '',
+            avatarPrompt: ctx.avatarPrompt || '',
+            toneMode: ctx.toneMode || 'auto',
+            softened: Boolean(softened),
+            isExtension: Boolean(isExtension),
+            qcFeedback: Array.isArray(ctx.qcFeedback) ? ctx.qcFeedback : [],
+        });
+    }
+    return ctx.prompt;
 };
 
 /** Download a gs:// object and return its base64 (for Veo's inline image input). */
@@ -1793,7 +2065,7 @@ const beginVideoJob = async (ctx) => {
     }
 
     if (interactionId) {
-        await saveVideoJob(interactionId, ctx);
+        await saveVideoJob(interactionId, { ...ctx, isExtension: false });
         return { operationName: interactionId, api: 'interactions', model: usedModel, fallback: usedModel !== chain[0] };
     }
 
@@ -1812,6 +2084,7 @@ const beginVideoJob = async (ctx) => {
             ratio,
             durationSeconds: snapVeoDuration(effectiveSecs),
         });
+        await saveVideoJob(veoOp, { ...ctx, isExtension: false });
         console.log(`[Veo] quota fallback operation ${veoOp}`);
         return { operationName: veoOp, api: 'veo', model: VIDEO_MODEL_LAST_RESORT, fallback: true };
     }
@@ -1821,15 +2094,213 @@ const beginVideoJob = async (ctx) => {
     throw quotaErr;
 };
 
-// POST /api/gemini/generate-video// Body: { prompt, imageBase64, aspectRatio, durationSeconds, model, resolution }
-// Returns: { operationName: string, api: 'interactions' | 'veo' }
+/**
+ * Start one Interactive Studio clip attempt: tries Omni 1.2 native `extend`
+ * when eligible and enabled, transparently falling back to `image_to_video`
+ * from `frameUri` if the extend submission fails immediately.
+ */
+const startStudioClipAttempt = async (ctx) => {
+    const primaryModel = ctx.primaryModel || VIDEO_MODEL_DEFAULT;
+    const extendCheck = canUseStudioExtend({
+        enableExtend: ctx.isExtension,
+        prevClipGcsUri: ctx.prevClipGcsUri,
+        ownBucket: GCS_BUCKET_NAME,
+        modelId: primaryModel,
+        secs: ctx.secs,
+    });
+
+    if (extendCheck.ok) {
+        const extendPrompt = buildStudioPromptForContext(ctx, {
+            softened: Boolean(ctx.softened),
+            isExtension: true,
+        });
+        try {
+            const interactionId = await startOmniExtendInteraction({
+                modelId: primaryModel,
+                prompt: extendPrompt,
+                prevVideoUri: extendCheck.uri,
+                secs: ctx.secs,
+            });
+            await saveVideoJob(interactionId, {
+                ...ctx,
+                prompt: extendPrompt,
+                isExtension: true,
+                prevClipGcsUri: extendCheck.uri,
+            });
+            return {
+                operationName: interactionId,
+                api: 'interactions',
+                model: primaryModel,
+                fallback: false,
+                extendedAttempt: true,
+            };
+        } catch (err) {
+            if (!ctx.frameUri) throw err;
+            console.warn(`[Studio] Omni extend start failed (${err.message}); falling back to image-to-video`);
+        }
+    }
+
+    const i2vPrompt = buildStudioPromptForContext(ctx, {
+        softened: Boolean(ctx.softened),
+        isExtension: false,
+    });
+    const res = await beginVideoJob({
+        ...ctx,
+        primaryModel,
+        prompt: i2vPrompt,
+        isExtension: false,
+    });
+    return { ...res, extendedAttempt: false };
+};
+
+/**
+ * Post-process a completed Interactive Studio video handle:
+ *  1. If generated via Omni 1.2 `extend`, slice out the new tail with
+ *     frame-accurate `-video_track_timescale 90000` (falling back to
+ *     `image_to_video` if slicing fails).
+ *  2. If Studio QC is enabled, run FFmpeg audio + Gemini 4 multimodal QC,
+ *     automatically retrying once (with ~15% cutoff dialogue trim if needed)
+ *     and returning the highest-scoring candidate.
+ */
+const finalizeStudioVideoAttempt = async ({ handle, finalUri, extendedUsed = false }) => {
+    const job = await loadVideoJob(handle);
+    if (!job) return { done: true, videoUri: finalUri };
+
+    let clipUri = finalUri;
+    let wasExtended = false;
+
+    if (extendedUsed && job.isExtension && job.prevClipGcsUri) {
+        try {
+            clipUri = await sliceExtendedClipToBucket({
+                extendedGcsUri: finalUri,
+                prevClipGcsUri: job.prevClipGcsUri,
+            });
+            wasExtended = true;
+        } catch (sliceErr) {
+            console.warn(`[Studio] Omni extend slice failed (${sliceErr.message}); falling back to image-to-video`);
+            if (job.frameUri) {
+                try {
+                    const fallback = await startStudioClipAttempt({
+                        ...job,
+                        primaryModel: VIDEO_MODEL_DEFAULT,
+                        isExtension: false,
+                        blockRetries: 0,
+                        softened: false,
+                    });
+                    return {
+                        done: false,
+                        operationName: fallback.operationName,
+                        statusText: 'Extend slice failed, regenerating from last frame...',
+                    };
+                } catch (fbErr) {
+                    console.error('[Studio] extend slice fallback failed:', fbErr.message);
+                }
+            }
+            const prior = finalizeFromPriorCandidates(job);
+            if (prior) return prior;
+            return { done: true, error: `Seamless extend failed: ${sliceErr.message}` };
+        }
+    }
+
+    if (!job.enableQc || !AUTOPILOT_QC_ENABLED || !job.segment) {
+        return { done: true, videoUri: clipUri, extended: wasExtended };
+    }
+
+    const qc = await runClipQc({
+        gcsUri: clipUri,
+        segment: job.segment,
+        job: {
+            spec: {
+                gamingDevice: job.gamingDevice,
+                avatarPrompt: job.avatarPrompt,
+                toneMode: job.toneMode,
+                dialoguePacing: job.dialoguePacing,
+            },
+        },
+    });
+
+    console.log(
+        `[Studio] clip QC (take ${job.qcAttempt + 1}/${1 + job.maxQcRetries}${wasExtended ? ', extend' : ''}): `
+        + `pass=${qc.pass} score=${qc.score} issues=[${qc.issues.join(',')}] ${qc.summary}`
+    );
+
+    const outcome = decideStudioQcOutcome({
+        job,
+        gcsUri: clipUri,
+        extended: wasExtended,
+        qc,
+    });
+    if (outcome.action === 'finalize') {
+        return outcome.payload;
+    }
+
+    const serious = isSeriousMood(job.segment.sceneMood, job.toneMode);
+    const qcFeedback = buildQcRetryGuidance({
+        issues: qc.issues,
+        fixHint: qc.fixHint,
+        serious,
+    });
+
+    let nextSegment = job.segment;
+    if (outcome.needsDialogueTrim) {
+        const trimmed = await shortenDialogueForQcRetry({
+            segment: nextSegment,
+            job: { spec: { dialoguePacing: job.dialoguePacing || 'Normal' } },
+            isFinalShot: job.isFinalShot,
+        });
+        if (trimmed) {
+            console.log(`[Studio] QC cutoff trim: "${nextSegment.dialogue}" → "${trimmed}"`);
+            nextSegment = { ...nextSegment, dialogue: trimmed };
+        }
+    }
+
+    try {
+        const retry = await startStudioClipAttempt({
+            ...job,
+            primaryModel: VIDEO_MODEL_DEFAULT,
+            segment: nextSegment,
+            qcFeedback,
+            initialFailedIssues: outcome.initialFailedIssues,
+            candidates: outcome.candidates,
+            qcAttempt: outcome.nextAttempt,
+            blockRetries: 0,
+            extendBlockRetries: 0,
+            softened: false,
+            isExtension: Boolean(job.isExtension && job.prevClipGcsUri && job.secs <= 10),
+        });
+        return {
+            done: false,
+            operationName: retry.operationName,
+            statusText: `QC retrying (${qc.issues.join(', ')})...`,
+        };
+    } catch (retryErr) {
+        console.warn('[Studio] QC retry launch failed; keeping prior candidate:', retryErr.message);
+        const prior = finalizeFromPriorCandidates({
+            ...job,
+            candidates: outcome.candidates,
+            initialFailedIssues: outcome.initialFailedIssues,
+        });
+        if (prior) return prior;
+        return { done: true, videoUri: clipUri, extended: wasExtended };
+    }
+};
+
+// POST /api/gemini/generate-video
+// Body: { prompt?, imageBase64, aspectRatio, durationSeconds, model, resolution, segment?, gamingDevice?, avatarPrompt?, toneMode?, dialoguePacing?, isFinalShot?, prevClipGcsUri?, enableExtend?, enableQc? }
+// Returns: { operationName: string, api: 'interactions' | 'veo', model?: string, extendedAttempt?: boolean }
 //
 // `operationName` is an opaque handle the client hands back to
 // /api/gemini/video-operation. For Gemini Omni it is an interaction id; for Veo
 // it is a long-running-operation name.
 apiRouter.post('/gemini/generate-video', async (req, res) => {
-    const { prompt, imageBase64, aspectRatio, durationSeconds, model, resolution } = req.body;
-    if (!prompt || !imageBase64) return res.status(400).json({ error: 'prompt and imageBase64 are required' });
+    const {
+        prompt, imageBase64, aspectRatio, durationSeconds, model, resolution,
+        segment, gamingDevice, avatarPrompt, toneMode, dialoguePacing,
+        isFinalShot, prevClipGcsUri, enableExtend, enableQc,
+    } = req.body;
+    if ((!prompt && !segment) || !imageBase64) {
+        return res.status(400).json({ error: 'imageBase64 and either prompt or segment are required' });
+    }
 
     const modelId = model || VIDEO_MODEL_DEFAULT;
     const ratio = aspectRatio === '9:16' ? '9:16' : '16:9';
@@ -1839,6 +2310,20 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
     const parsedImage = parseDataUrlImage(imageBase64);
     const rawImageBase64 = parsedImage.base64;
     const imageMimeType = parsedImage.mimeType;
+
+    const normalizedSegment = (segment && typeof segment === 'object') ? {
+        id: Number(segment.id) || 1,
+        duration: Number(durationSeconds ?? segment.duration) || 8,
+        sceneMood: SCENE_MOODS.includes(segment.sceneMood) ? segment.sceneMood : '',
+        vocalTone: String(segment.vocalTone || '').trim().slice(0, 200),
+        facialExpression: String(segment.facialExpression || '').trim().slice(0, 200),
+        prompt: String(segment.prompt || '').trim().slice(0, 1000),
+        dialogue: String(segment.dialogue || '').trim().slice(0, 1000),
+    } : null;
+
+    const resolvedToneMode = TONE_MODES.includes(toneMode) ? toneMode : 'auto';
+    const resolvedPacing = ['Slow', 'Normal', 'Fast'].includes(dialoguePacing) ? dialoguePacing : 'Normal';
+    const wantsQc = Boolean(enableQc) && AUTOPILOT_QC_ENABLED && Boolean(normalizedSegment);
 
     try {
         // ── Gemini Omni via the Interactions API ────────────────────────────
@@ -1850,8 +2335,8 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
                 });
             }
 
-            // The documented image input is a gs:// URI, so persist the start
-            // frame first. It doubles as a record of what each clip was seeded from.
+            // Always persist the start frame first: required for image_to_video
+            // and serves as an instant fallback if Omni extend is blocked or fails.
             const frameUri = await uploadImageToBucket({
                 base64: rawImageBase64,
                 mimeType: imageMimeType,
@@ -1864,18 +2349,54 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
 
             // Gemini Omni 1.2 Flash accepts 3..15s; legacy Omni 1.1 accepts 3..10s.
             const maxSecs = maxDurationForVideoModel(modelId);
-            const secs = Math.min(maxSecs, Math.max(3, Math.round(Number(durationSeconds) || 8)));
+            const secs = Math.min(maxSecs, Math.max(3, Math.round(Number(durationSeconds ?? normalizedSegment?.duration) || 8)));
             const wantedResolution = String(resolution || VIDEO_RESOLUTION_DEFAULT);
 
+            const extendCheck = canUseStudioExtend({
+                enableExtend: Boolean(enableExtend),
+                prevClipGcsUri,
+                ownBucket: GCS_BUCKET_NAME,
+                modelId,
+                secs,
+            });
+            if (normalizedSegment) normalizedSegment.duration = secs;
+
+            const jobCtx = {
+                primaryModel: modelId,
+                prompt: prompt || '',
+                frameUri,
+                ratio,
+                secs,
+                wantedResolution,
+                durationSeconds: secs,
+                rawImageBase64,
+                imageMimeType,
+                blockRetries: 0,
+                isExtension: extendCheck.ok,
+                prevClipGcsUri: extendCheck.uri,
+                extendBlockRetries: 0,
+                enableQc: wantsQc,
+                qcAttempt: 0,
+                maxQcRetries: wantsQc ? AUTOPILOT_QC_MAX_RETRIES : 0,
+                isFinalShot: Boolean(isFinalShot),
+                gamingDevice: String(gamingDevice || ''),
+                avatarPrompt: String(avatarPrompt || ''),
+                toneMode: resolvedToneMode,
+                dialoguePacing: resolvedPacing,
+                originalDialogue: normalizedSegment?.dialogue || '',
+                segment: normalizedSegment,
+                qcFeedback: [],
+                initialFailedIssues: [],
+                candidates: [],
+            };
+
             try {
-                const result = await beginVideoJob({
-                    primaryModel: modelId,
-                    prompt, frameUri, ratio, secs, wantedResolution,
-                    durationSeconds: secs, rawImageBase64, imageMimeType,
-                    blockRetries: 0,
-                });
+                const result = await startStudioClipAttempt(jobCtx);
                 if (result.fallback) console.log(`[Omni] started via fallback → ${result.model}`);
-                console.log(`[Omni] ${result.api} handle ${result.operationName} (model=${result.model})`);
+                console.log(
+                    `[Omni] ${result.api} handle ${result.operationName} `
+                    + `(model=${result.model}, extend=${Boolean(result.extendedAttempt)}, qc=${wantsQc})`
+                );
                 return res.json(result);
             } catch (err) {
                 if (err.allQuota) {
@@ -1889,14 +2410,59 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
         }
 
         // ── Veo via predictLongRunning (reachable via VIDEO_MODEL) ──────────
+        const veoSecs = snapVeoDuration(durationSeconds ?? normalizedSegment?.duration);
+        if (normalizedSegment) normalizedSegment.duration = veoSecs;
+        const veoPrompt = normalizedSegment
+            ? buildClipVideoPrompt({
+                segment: normalizedSegment,
+                gamingDevice: String(gamingDevice || ''),
+                avatarPrompt: String(avatarPrompt || ''),
+                toneMode: resolvedToneMode,
+                isExtension: false,
+            })
+            : prompt;
+
         const veoOperation = await startVeoOperation({
             modelId,
-            prompt,
+            prompt: veoPrompt,
             imageBase64: rawImageBase64,
             imageMimeType,
             ratio,
-            durationSeconds: snapVeoDuration(durationSeconds),
+            durationSeconds: veoSecs,
         });
+        if (wantsQc && GCS_BUCKET_NAME) {
+            const frameUri = await uploadImageToBucket({
+                base64: rawImageBase64,
+                mimeType: imageMimeType,
+                label: 'startframe',
+                prefix: 'frames',
+            });
+            await saveVideoJob(veoOperation, {
+                primaryModel: modelId,
+                prompt: veoPrompt,
+                frameUri,
+                ratio,
+                secs: veoSecs,
+                wantedResolution: '720p',
+                durationSeconds: veoSecs,
+                blockRetries: 0,
+                isExtension: false,
+                prevClipGcsUri: null,
+                enableQc: true,
+                qcAttempt: 0,
+                maxQcRetries: AUTOPILOT_QC_MAX_RETRIES,
+                isFinalShot: Boolean(isFinalShot),
+                gamingDevice: String(gamingDevice || ''),
+                avatarPrompt: String(avatarPrompt || ''),
+                toneMode: resolvedToneMode,
+                dialoguePacing: resolvedPacing,
+                originalDialogue: normalizedSegment?.dialogue || '',
+                segment: normalizedSegment,
+                qcFeedback: [],
+                initialFailedIssues: [],
+                candidates: [],
+            });
+        }
         res.json({ operationName: veoOperation, api: 'veo', model: modelId });
     } catch (err) {
         console.error('[Gemini] generate-video error:', err);
@@ -1905,7 +2471,7 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
 });
 
 // GET /api/gemini/video-operation?name=xxx
-// Returns: { done: bool, videoUri?: string, videoBase64?: string, error?: string }
+// Returns: { done: bool, videoUri?: string, videoBase64?: string, operationName?: string, statusText?: string, qc?: object, extended?: bool, updatedDialogue?: string, error?: string }
 //
 // `name` is either a Gemini Omni interaction id or a Veo long-running-operation
 // name; they are told apart by whether the value looks like an LRO path.
@@ -1930,53 +2496,90 @@ apiRouter.get('/gemini/video-operation', async (req, res) => {
             if (status && status !== 'completed') {
                 // The failure detail lives in a top-level `errors` ARRAY (and is
                 // mirrored on the model_output step) — not a singular `error`.
-                // Reading the wrong shape is why this used to surface as a bare
-                // "Video generation failed: failed" with no reason.
                 const failure = extractInteractionError(interaction);
                 console.warn(`[Omni] interaction ${name} ${status}: ${failure.code || 'unknown'} — ${failure.message}`);
 
-                // The RAI filter rejects photorealistic people fairly often, and
-                // this app's whole premise is a photorealistic streamer. The
-                // filter is non-deterministic, so on a block we resubmit: retry
-                // Omni a few times, then fall through to Veo (more permissive via
-                // personGeneration: allow_adult). The client keeps polling the
-                // handle we hand back, so the whole retry is transparent.
                 const isBlocked = isRaiBlockError(failure.code, failure.message);
-                if (isBlocked) {
-                    const job = await loadVideoJob(name);
-                    if (job) {
-                        try {
-                            const retries = job.blockRetries || 0;
-                            if (retries < VIDEO_BLOCK_RETRIES) {
-                                console.warn(`[Omni] ${name} content_blocked; retry ${retries + 1}/${VIDEO_BLOCK_RETRIES} on Omni`);
-                                const r = await beginVideoJob({
-                                    primaryModel: VIDEO_MODEL_DEFAULT,
-                                    prompt: job.prompt, frameUri: job.frameUri,
-                                    ratio: job.ratio, secs: job.secs, wantedResolution: job.wantedResolution,
-                                    durationSeconds: job.durationSeconds,
-                                    blockRetries: retries + 1,
-                                });
-                                return res.json({ done: false, operationName: r.operationName });
-                            }
-                            const jobSecs = Number(job.durationSeconds || job.secs) || 8;
-                            if (VIDEO_MODEL_LAST_RESORT && job.frameUri && jobSecs <= 8) {
-                                console.warn(`[Omni] ${name} content_blocked after ${retries} retries; falling back to ${VIDEO_MODEL_LAST_RESORT}`);
-                                const imageBase64 = await gcsObjectToBase64(job.frameUri);
-                                const veoOp = await startVeoOperation({
-                                    modelId: VIDEO_MODEL_LAST_RESORT,
-                                    prompt: job.prompt,
-                                    imageBase64,
-                                    imageMimeType: imageMimeFromUri(job.frameUri),
-                                    ratio: job.ratio,
-                                    durationSeconds: snapVeoDuration(jobSecs),
-                                });
-                                return res.json({ done: false, operationName: veoOp });
-                            }
-                        } catch (retryErr) {
-                            console.error('[Omni] content_blocked retry failed:', retryErr.message);
-                            // fall through to the blocked message below
+                const job = await loadVideoJob(name);
+
+                // 1) Omni Extend recovery: retry extend once with softened prompt on RAI
+                //    block, then transparently fall back to image-to-video from frameUri.
+                if (job?.isExtension) {
+                    try {
+                        if (isBlocked && job.extendBlockRetries < 1 && job.prevClipGcsUri) {
+                            console.warn(`[Omni] ${name} extend blocked; retrying extend once with softened framing`);
+                            const r = await startStudioClipAttempt({
+                                ...job,
+                                primaryModel: VIDEO_MODEL_DEFAULT,
+                                isExtension: true,
+                                softened: true,
+                                extendBlockRetries: job.extendBlockRetries + 1,
+                            });
+                            return res.json({ done: false, operationName: r.operationName, statusText: 'Retrying seamless extend...' });
                         }
+                        if (job.frameUri) {
+                            console.warn(`[Omni] ${name} extend failed (${failure.code || status}); falling back to image-to-video`);
+                            const r = await startStudioClipAttempt({
+                                ...job,
+                                primaryModel: VIDEO_MODEL_DEFAULT,
+                                isExtension: false,
+                                softened: false,
+                                blockRetries: 0,
+                            });
+                            return res.json({ done: false, operationName: r.operationName, statusText: 'Falling back to frame continuity...' });
+                        }
+                    } catch (extErr) {
+                        console.error('[Omni] extend recovery failed:', extErr.message);
                     }
+                }
+
+                // 2) Standard image-to-video RAI recovery: retry Omni up to
+                //    VIDEO_BLOCK_RETRIES times (softening framing on retries), then
+                //    fall back to Veo 3.1 Fast for <= 8s clips.
+                if (isBlocked && job) {
+                    try {
+                        const retries = job.blockRetries || 0;
+                        if (retries < VIDEO_BLOCK_RETRIES) {
+                            console.warn(`[Omni] ${name} content_blocked; retry ${retries + 1}/${VIDEO_BLOCK_RETRIES} on Omni`);
+                            const r = await startStudioClipAttempt({
+                                ...job,
+                                primaryModel: VIDEO_MODEL_DEFAULT,
+                                isExtension: false,
+                                softened: true,
+                                blockRetries: retries + 1,
+                            });
+                            return res.json({ done: false, operationName: r.operationName, statusText: `Retrying safety filter (${retries + 1}/${VIDEO_BLOCK_RETRIES})...` });
+                        }
+                        const jobSecs = Number(job.durationSeconds || job.secs) || 8;
+                        if (VIDEO_MODEL_LAST_RESORT && job.frameUri && jobSecs <= 8) {
+                            console.warn(`[Omni] ${name} content_blocked after ${retries} retries; falling back to ${VIDEO_MODEL_LAST_RESORT}`);
+                            const imageBase64 = await gcsObjectToBase64(job.frameUri);
+                            const rescuePrompt = buildStudioPromptForContext(job, { softened: true, isExtension: false });
+                            const veoOp = await startVeoOperation({
+                                modelId: VIDEO_MODEL_LAST_RESORT,
+                                prompt: rescuePrompt,
+                                imageBase64,
+                                imageMimeType: imageMimeFromUri(job.frameUri),
+                                ratio: job.ratio,
+                                durationSeconds: snapVeoDuration(jobSecs),
+                            });
+                            await saveVideoJob(veoOp, { ...job, prompt: rescuePrompt, isExtension: false, blockRetries: retries });
+                            return res.json({ done: false, operationName: veoOp, statusText: 'Switching to safety-net video engine...' });
+                        }
+                    } catch (retryErr) {
+                        console.error('[Omni] content_blocked retry failed:', retryErr.message);
+                    }
+                }
+
+                // 3) If this was a QC retry and we already have a completed earlier take,
+                //    fail-open by returning the best earlier candidate instead of failing.
+                const prior = finalizeFromPriorCandidates(job);
+                if (prior) {
+                    console.warn(`[Studio] ${name} QC retry failed (${failure.code || status}); keeping best prior candidate`);
+                    return res.json(prior);
+                }
+
+                if (isBlocked) {
                     return res.json({
                         done: true,
                         error: 'Blocked by the Vertex AI safety filter: the generated video was judged to contain '
@@ -1990,6 +2593,9 @@ apiRouter.get('/gemini/video-operation', async (req, res) => {
 
             const video = extractInteractionVideo(interaction);
             if (!video) {
+                const job = await loadVideoJob(name);
+                const prior = finalizeFromPriorCandidates(job);
+                if (prior) return res.json(prior);
                 const thoughts = extractInteractionThoughts(interaction);
                 return res.json({
                     done: true,
@@ -2009,7 +2615,8 @@ apiRouter.get('/gemini/video-operation', async (req, res) => {
                         console.error('[GCS] Copy to customer bucket failed, using original URI:', copyErr.message);
                     }
                 }
-                return res.json({ done: true, videoUri: finalUri });
+                const payload = await finalizeStudioVideoAttempt({ handle: name, finalUri, extendedUsed: true });
+                return res.json(payload);
             }
 
             // Inline bytes (no gcs_uri honoured): persist, else hand back base64.
@@ -2020,7 +2627,8 @@ apiRouter.get('/gemini/video-operation', async (req, res) => {
                         .save(Buffer.from(video.data, 'base64'), { contentType: 'video/mp4', resumable: false });
                     const uri = `gs://${GCS_BUCKET_NAME}/${objectName}`;
                     console.log(`[Omni] inline video uploaded to ${uri}`);
-                    return res.json({ done: true, videoUri: uri });
+                    const payload = await finalizeStudioVideoAttempt({ handle: name, finalUri: uri, extendedUsed: true });
+                    return res.json(payload);
                 } catch (uploadErr) {
                     console.error('[GCS] Failed to upload inline video bytes:', uploadErr.message);
                 }
@@ -2063,6 +2671,8 @@ apiRouter.get('/gemini/video-operation', async (req, res) => {
             return res.json({ done: false });
         }
         if (operation.error) {
+            const prior = finalizeFromPriorCandidates(await loadVideoJob(name));
+            if (prior) return res.json(prior);
             return res.json({ done: true, error: operation.error.message || 'Video generation failed' });
         }
 
@@ -2072,6 +2682,8 @@ apiRouter.get('/gemini/video-operation', async (req, res) => {
         // Check for RAI (Responsible AI) content filter — video blocked by safety policy
         const raiFilteredCount = operation.response?.raiMediaFilteredCount;
         if (raiFilteredCount && raiFilteredCount > 0) {
+            const prior = finalizeFromPriorCandidates(await loadVideoJob(name));
+            if (prior) return res.json(prior);
             const reasons = operation.response?.raiMediaFilteredReasons || [];
             const reason = reasons[0] || 'Content policy violation';
             console.warn(`[Gemini] Video blocked by RAI filter: ${reason}`);
@@ -2083,6 +2695,8 @@ apiRouter.get('/gemini/video-operation', async (req, res) => {
         const { uri: videoUri, base64: videoBase64 } = extractVeoVideoPayload(operation);
 
         if (!videoUri && !videoBase64) {
+            const prior = finalizeFromPriorCandidates(await loadVideoJob(name));
+            if (prior) return res.json(prior);
             return res.json({ done: true, error: 'No video URI returned. Response: ' + JSON.stringify(operation.response) });
         }
 
@@ -2122,7 +2736,8 @@ apiRouter.get('/gemini/video-operation', async (req, res) => {
             }
         }
 
-        res.json({ done: true, videoUri: finalVideoUri });
+        const payload = await finalizeStudioVideoAttempt({ handle: name, finalUri: finalVideoUri, extendedUsed: false });
+        res.json(payload);
     } catch (err) {
         console.error('[Gemini] video-operation error:', err);
         res.status(500).json({ error: err.message });
@@ -2947,50 +3562,7 @@ const generateAutopilotScript = async (job, variantIdx) => {
 
     // Speech budget gate: check word + syllable + CJK density per shot and
     // automatically tighten ONLY violating lines before paying for video render.
-    let fitted = segments;
-    for (let pass = 1; pass <= 2; pass += 1) {
-        const fit = checkDialogueFit(fitted, pacing);
-        if (fit.ok) break;
-        console.log(
-            `[Autopilot] ${job.id} v${variantIdx} dialogue outside target range (pass ${pass}): `
-            + fit.violations.map((v) => `shot ${v.id}: ${v.reason}`).join('; ')
-        );
-        try {
-            const tightenResp = await ai.models.generateContent({
-                model: GEMINI_SCRIPT_MODEL,
-                contents: [{ role: 'user', parts: [{ text: buildTightenDialoguePrompt(fitted, fit.violations, pacing) }] }],
-                config: {
-                    ...scriptThinkingConfig(GEMINI_SCRIPT_MODEL, 'LOW'),
-                    systemInstruction: 'You adjust spoken video dialogue to land strictly inside the target min-max word and syllable budget (neither cut off nor leaving silent stalls) while keeping the exact emotional mood and call to action. Return JSON only.',
-                    responseMimeType: 'application/json',
-                    responseSchema: {
-                        type: Type.ARRAY,
-                        items: {
-                            type: Type.OBJECT,
-                            properties: {
-                                id: { type: Type.INTEGER },
-                                dialogue: { type: Type.STRING },
-                            },
-                            required: ['id', 'dialogue'],
-                        },
-                    },
-                },
-            });
-            const rewrites = JSON.parse(tightenResp.text || '[]');
-            if (Array.isArray(rewrites) && rewrites.length) {
-                const byId = new Map(rewrites.map((r) => [Number(r.id), String(r.dialogue || '').trim()]));
-                fitted = fitted.map((seg) => {
-                    const next = byId.get(seg.id);
-                    return next ? { ...seg, dialogue: next.slice(0, 1000) } : seg;
-                });
-            }
-        } catch (tightenErr) {
-            console.warn(`[Autopilot] ${job.id} v${variantIdx} dialogue tightening failed:`, tightenErr.message);
-            break;
-        }
-    }
-
-    return fitted;
+    return runDialogueFitGate(ai, segments, pacing, `[Autopilot] ${job.id} v${variantIdx}`);
 };
 
 /** Poll a video handle until it resolves, reusing the interactive read paths. */

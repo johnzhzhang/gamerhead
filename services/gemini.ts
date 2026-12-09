@@ -1,5 +1,5 @@
 
-import { GameInfo, ScriptResult, AvatarConfig, VeoSegment, VideoModel } from "../types";
+import { GameInfo, ScriptResult, AvatarConfig, VeoSegment, VideoModel, ToneMode, DialoguePacking, ClipQcRecord } from "../types";
 import { 
     constructGeneratorPrompt, 
     constructAvatarPrompt,
@@ -7,6 +7,43 @@ import {
     constructVeoGenerationPrompt
 } from "./prompts";
 import { compressVideo } from "../utils/videoUtils";
+
+export interface AppRuntimeConfig {
+  googleClientId: string | null;
+  scriptModel: string;
+  avatarModel: string;
+  videoModel: string;
+  maxClipSeconds: number;
+  qcEnabled: boolean;
+  qcMaxRetries: number;
+  seamlessContinuityDefault: boolean;
+  moodStartFrameDefault: boolean;
+}
+
+let cachedAppConfig: AppRuntimeConfig | null = null;
+export const fetchAppConfig = async (): Promise<AppRuntimeConfig | null> => {
+  if (cachedAppConfig) return cachedAppConfig;
+  try {
+    const res = await fetch('/api/config');
+    if (!res.ok) return null;
+    const cfg = await res.json();
+    cachedAppConfig = {
+      googleClientId: cfg?.googleClientId || null,
+      scriptModel: cfg?.scriptModel || 'gemini-4-hydrogen',
+      avatarModel: cfg?.avatarModel || 'gemini-nano-banana-3',
+      videoModel: cfg?.videoModel || 'gemini-omni-1.2-flash',
+      maxClipSeconds: Number(cfg?.maxClipSeconds) || 10,
+      qcEnabled: cfg?.qcEnabled !== false,
+      qcMaxRetries: Number(cfg?.qcMaxRetries ?? 1),
+      seamlessContinuityDefault: cfg?.seamlessContinuityDefault !== false,
+      moodStartFrameDefault: cfg?.moodStartFrameDefault !== false,
+    };
+    if (cachedAppConfig.scriptModel) scriptModelLabel = cachedAppConfig.scriptModel;
+    return cachedAppConfig;
+  } catch {
+    return null;
+  }
+};
 
 /**
  * The script model, for activity logging. The server decides it (SCRIPT_MODEL), so
@@ -16,14 +53,42 @@ import { compressVideo } from "../utils/videoUtils";
 let scriptModelLabel = 'script-model';
 const scriptModel = async (): Promise<string> => {
   if (scriptModelLabel !== 'script-model') return scriptModelLabel;
-  try {
-    const cfg = await (await fetch('/api/config')).json();
-    if (cfg?.scriptModel) scriptModelLabel = cfg.scriptModel;
-  } catch { /* logging only; keep the placeholder */ }
+  const cfg = await fetchAppConfig();
+  if (cfg?.scriptModel) scriptModelLabel = cfg.scriptModel;
   return scriptModelLabel;
 };
 import { logEvent } from "./logging";
 import { apiFetch as authFetch } from "./auth";
+
+/**
+ * Read a local gameplay File's duration (in seconds) using an off-DOM video
+ * element so `/api/gemini/generate-script` can run exact `planShotDurations`
+ * shot planning identical to Autopilot.
+ */
+const probeVideoDuration = (file: File): Promise<number | null> => new Promise((resolve) => {
+  const url = URL.createObjectURL(file);
+  const video = document.createElement('video');
+  video.preload = 'metadata';
+  video.muted = true;
+  let settled = false;
+  const finish = (val: number | null) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    video.onloadedmetadata = null;
+    video.onerror = null;
+    video.src = '';
+    URL.revokeObjectURL(url);
+    resolve(val);
+  };
+  const timer = setTimeout(() => finish(null), 5000);
+  video.onloadedmetadata = () => {
+    const d = Number(video.duration);
+    finish(Number.isFinite(d) && d > 0 ? d : null);
+  };
+  video.onerror = () => finish(null);
+  video.src = url;
+});
 
 // ---------------------------------------------------------------------------
 // NOTE: All Gemini / Veo API calls are proxied through the Express backend
@@ -70,13 +135,16 @@ const apiFetch = async (path: string, options?: RequestInit): Promise<any> => {
 export const generateStreamerScript = async (
   info: GameInfo,
   onStatusUpdate?: (status: string, progress: number) => void,
-  cachedInlineData?: { data: string, mimeType: string }
+  cachedInlineData?: { data: string, mimeType: string },
+  avatarPrompt?: string
 ): Promise<ScriptResult> => {
   const prompt = constructGeneratorPrompt(info);
   const finalMimeType = info.videoFile?.type || 'video/mp4';
   let inlineData: { data: string, mimeType: string } | undefined;
+  let videoDurationSeconds: number | null = null;
 
   if (info.videoFile) {
+    videoDurationSeconds = await probeVideoDuration(info.videoFile);
     if (cachedInlineData) {
       if (onStatusUpdate) onStatusUpdate("Using cached video...", 50);
       inlineData = cachedInlineData;
@@ -99,7 +167,7 @@ export const generateStreamerScript = async (
     if (onStatusUpdate) onStatusUpdate("Analyzing visuals...", 70);
   }
 
-  if (onStatusUpdate) onStatusUpdate("Generating script...", 85);
+  if (onStatusUpdate) onStatusUpdate("Generating script & checking speech timing...", 85);
 
   try {
     const result = await apiFetch('/api/gemini/generate-script', {
@@ -107,6 +175,19 @@ export const generateStreamerScript = async (
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         prompt,
+        gameInfo: {
+          title: info.title,
+          url: info.url,
+          cta: info.cta,
+          gamingDevice: info.gamingDevice,
+          dialoguePacking: info.dialoguePacking,
+          toneMode: info.toneMode || 'auto',
+          additionalInstructions: info.additionalInstructions,
+          searchGrounding: info.searchGrounding,
+          layoutType: info.layoutType,
+          videoDurationSeconds,
+        },
+        avatarPrompt: avatarPrompt || '',
         inlineData: inlineData || null,
         videoMimeType: finalMimeType,
         searchGrounding: info.searchGrounding,
@@ -162,6 +243,13 @@ export const generateStreamerAvatar = async (config: AvatarConfig): Promise<Avat
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         prompt,
+        avatarSpec: {
+          appearance: config.appearance,
+          setting: config.setting,
+          gamingDevice: config.gamingDevice || '',
+          removeBackground: Boolean(config.removeBackground),
+          hasReference: Boolean(config.referenceImage),
+        },
         model: config.model,
         aspectRatio: config.aspectRatio,
         referenceImageData,
@@ -181,6 +269,35 @@ export const generateStreamerAvatar = async (config: AvatarConfig): Promise<Avat
     logEvent('image', config.model, 'failed', { error: error.message });
     throw error;
   }
+};
+
+/**
+ * Generate a same-person serious/concerned start frame via Nano Banana 3 for
+ * empathetic/tragic/urgent shots in Interactive Studio (parity with Autopilot v1.8).
+ */
+export const generateMoodStartFrame = async (params: {
+  avatarGcsUri?: string | null;
+  avatarBase64?: string | null;
+  avatarPrompt?: string;
+  gamingDevice?: string;
+  aspectRatio: '16:9' | '9:16';
+  removeBackground?: boolean;
+  signal?: AbortSignal;
+}): Promise<{ imageData: string; gcsUri?: string }> => {
+  const result = await apiFetch('/api/gemini/mood-start-frame', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: params.signal,
+    body: JSON.stringify({
+      avatarGcsUri: params.avatarGcsUri || undefined,
+      avatarBase64: params.avatarGcsUri ? undefined : (params.avatarBase64 || undefined),
+      avatarPrompt: params.avatarPrompt || '',
+      gamingDevice: params.gamingDevice || '',
+      aspectRatio: params.aspectRatio,
+      removeBackground: Boolean(params.removeBackground),
+    }),
+  });
+  return { imageData: result.imageData, gcsUri: result.gcsUri };
 };
 
 // ---------------------------------------------------------------------------
@@ -205,12 +322,27 @@ export const analyzeScriptForVeo = async (script: string): Promise<VeoSegment[]>
 };
 
 // ---------------------------------------------------------------------------
-// VEO VIDEO CLIP GENERATION
+// VIDEO CLIP GENERATION (Omni 1.2 + Native Extend + Automated Clip QC)
 // ---------------------------------------------------------------------------
-/** A generated clip: a blob/data URL for immediate playback plus the durable gs:// URI. */
+/** A generated clip: a blob/data URL for immediate playback plus GCS URI & QC metadata. */
 export interface VeoClipResult {
   blobUrl: string;
   gcsUri?: string;
+  qc?: ClipQcRecord | null;
+  extended?: boolean;
+  updatedDialogue?: string;
+}
+
+export interface StudioClipOptions {
+  segment?: VeoSegment;
+  avatarPrompt?: string;
+  toneMode?: ToneMode;
+  dialoguePacing?: DialoguePacking;
+  isFinalShot?: boolean;
+  prevClipGcsUri?: string;
+  enableExtend?: boolean;
+  enableQc?: boolean;
+  onStatus?: (statusText: string) => void;
 }
 
 export const generateVeoClip = async (
@@ -218,10 +350,11 @@ export const generateVeoClip = async (
   dialogue: string,
   imageBase64: string,
   aspectRatio: '16:9' | '9:16',
-  durationSeconds: 4 | 6 | 8,
+  durationSeconds: number,
   model: VideoModel,
   signal?: AbortSignal,
-  gamingDevice?: string
+  gamingDevice?: string,
+  options?: StudioClipOptions
 ): Promise<VeoClipResult> => {
   const refinedPrompt = constructVeoGenerationPrompt(prompt, dialogue, durationSeconds, gamingDevice);
 
@@ -230,35 +363,53 @@ export const generateVeoClip = async (
   // Step 1: Start video generation — returns operation name
   let operationName: string;
   try {
-    // Strip data URI prefix from imageBase64 if present
-    const rawImageBase64 = imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64;
-
+    // Preserve full data: URL (or raw base64) so server detects JPEG/PNG cleanly.
     const startResult = await apiFetch('/api/gemini/generate-video', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal,
       body: JSON.stringify({
         prompt: refinedPrompt,
-        imageBase64: rawImageBase64,
+        imageBase64,
         aspectRatio,
         durationSeconds,
-        model
+        model,
+        segment: options?.segment ? {
+          id: options.segment.id,
+          duration: durationSeconds,
+          sceneMood: options.segment.sceneMood || '',
+          vocalTone: options.segment.vocalTone || '',
+          facialExpression: options.segment.facialExpression || '',
+          prompt,
+          dialogue,
+        } : undefined,
+        gamingDevice: gamingDevice || '',
+        avatarPrompt: options?.avatarPrompt || '',
+        toneMode: options?.toneMode || 'auto',
+        dialoguePacing: options?.dialoguePacing || 'Normal',
+        isFinalShot: Boolean(options?.isFinalShot),
+        prevClipGcsUri: options?.prevClipGcsUri || undefined,
+        enableExtend: Boolean(options?.enableExtend),
+        enableQc: Boolean(options?.enableQc),
       })
     });
     operationName = startResult.operationName;
+    if (startResult.extendedAttempt) {
+      options?.onStatus?.('Extending seamlessly (Omni 1.2)...');
+    }
   } catch (err: any) {
     if (err.name === 'AbortError') throw err;
     logEvent('video', model, 'failed', { error: err.message });
     throw err;
   }
 
-  // Step 2: Poll for operation completion (max 300 seconds)
-  const MAX_POLL_MS = 300_000;
+  // Step 2: Poll for operation completion (max 420 seconds to allow 1 QC retry)
+  const MAX_POLL_MS = 420_000;
   const pollStartTime = Date.now();
   while (true) {
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     if (Date.now() - pollStartTime > MAX_POLL_MS) {
-      throw new Error(`Video generation timed out after 300 seconds. The operation may still be running.`);
+      throw new Error(`Video generation timed out after 420 seconds. The operation may still be running.`);
     }
     await new Promise(resolve => setTimeout(resolve, 5000));
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -276,10 +427,13 @@ export const generateVeoClip = async (
     }
 
     if (!pollResult.done) {
-      // The server may transparently resubmit (content_blocked retry, or a
-      // fallback to another model) and hand back a new handle to poll. Follow it.
+      // The server may transparently resubmit (content_blocked retry, extend
+      // fallback, or automated QC retry) and hand back a new handle to poll.
       if (pollResult.operationName && pollResult.operationName !== operationName) {
         operationName = pollResult.operationName;
+      }
+      if (pollResult.statusText) {
+        options?.onStatus?.(pollResult.statusText);
       }
       continue;
     }
@@ -292,8 +446,12 @@ export const generateVeoClip = async (
     // Step 3a: Server returned inline base64 video (no GCS URI)
     if (pollResult.videoBase64) {
       logEvent('video', model, 'success', { duration: durationSeconds });
-      // data:video/mp4;base64,... — usable directly in <video src>, but not durable.
-      return { blobUrl: pollResult.videoBase64 };
+      return {
+        blobUrl: pollResult.videoBase64,
+        qc: pollResult.qc ?? null,
+        extended: Boolean(pollResult.extended),
+        updatedDialogue: pollResult.updatedDialogue || undefined,
+      };
     }
 
     const videoUri: string = pollResult.videoUri;
@@ -305,7 +463,7 @@ export const generateVeoClip = async (
     try {
       const downloadUrl = `/api/gemini/download-video?uri=${encodeURIComponent(videoUri)}`;
       // authFetch (not raw fetch): a bare fetch here skipped the 401 refresh, so a
-      // token that expired during the multi-minute Veo poll failed the download.
+      // token that expired during the multi-minute video poll failed the download.
       const downloadResp = await authFetch(downloadUrl, { signal });
       if (!downloadResp.ok) {
         const errText = await downloadResp.text().catch(() => downloadResp.statusText);
@@ -315,10 +473,16 @@ export const generateVeoClip = async (
       logEvent('video', model, 'success', {
         duration: durationSeconds,
         gcsUri: videoUri.startsWith('gs://') ? videoUri : undefined,
+        extended: Boolean(pollResult.extended),
+        qcPass: pollResult.qc ? Boolean(pollResult.qc.pass) : null,
+        qcRetries: pollResult.qc ? Number(pollResult.qc.retries || 0) : 0,
       });
       return {
         blobUrl: URL.createObjectURL(blob),
         gcsUri: videoUri.startsWith('gs://') ? videoUri : undefined,
+        qc: pollResult.qc ?? null,
+        extended: Boolean(pollResult.extended),
+        updatedDialogue: pollResult.updatedDialogue || undefined,
       };
     } catch (err: any) {
       if (err.name === 'AbortError') throw err;

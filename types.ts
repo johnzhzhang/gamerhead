@@ -29,6 +29,7 @@ export interface GameInfo {
   videoFile: File | null;
   gamingDevice: GamingDevice;
   dialoguePacking: DialoguePacking;
+  toneMode?: ToneMode;
   additionalInstructions: string;
   targetAspectRatio: TargetAspectRatio;
   layoutType: LayoutType;
@@ -79,11 +80,32 @@ export interface AvatarHistoryEntry {
   createdAt: number | null;
 }
 
+/** Compact automated clip-level QC result (shared between Autopilot and Studio). */
+export interface ClipQcRecord {
+  checked: boolean;
+  pass: boolean;
+  score: number;
+  retries: number;
+  issues: string[];
+  repairedIssues: string[];
+  summary: string;
+  audio?: {
+    duration: number;
+    meanVolumeDb: number | null;
+    tailMeanVolumeDb: number | null;
+    trailingSilenceSecs: number | null;
+    maxMidPauseSecs: number | null;
+  } | null;
+}
+
 export interface VeoSegment {
   id: number;
   startTime: string;
   endTime: string;
-  duration: 4 | 6 | 8; // Strict duration options for Veo 3.1 Fast
+  duration: number; // 3–10s balanced grid on Omni 1.2 (4/6/8s on Veo)
+  sceneMood?: string;
+  vocalTone?: string;
+  facialExpression?: string;
   prompt: string;
   dialogue: string;
   // New fields for sequential generation
@@ -98,6 +120,11 @@ export interface VeoSegment {
   // history after the in-memory blob URL is gone.
   videoGcsUri?: string;
   videoOptionGcsUris?: (string | undefined)[];
+  // v1.9 Studio ↔ Autopilot parity metadata
+  qc?: ClipQcRecord | null;
+  extended?: boolean;
+  videoOptionQcs?: (ClipQcRecord | null | undefined)[];
+  videoOptionExtended?: (boolean | undefined)[];
 }
 
 /** A finished render that has been persisted to GCS. */

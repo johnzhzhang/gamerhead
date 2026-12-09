@@ -39,12 +39,25 @@ export interface AutopilotConfig {
   };
 }
 
+export interface AutopilotClipQcItem {
+  idx: number;
+  startTime: string;
+  endTime: string;
+  duration: number;
+  pass: boolean;
+  retries: number;
+  issues: string[];
+  repairedIssues: string[];
+  summary: string;
+}
+
 export interface AutopilotVariantQc {
   checked: number;
   passed: number;
   retried: number;
   warned: number;
   issues: string[];
+  clips?: AutopilotClipQcItem[];
 }
 
 export interface AutopilotVariantView {

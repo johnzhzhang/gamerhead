@@ -132,39 +132,114 @@ const QC_ISSUE_LABEL: Record<string, string> = {
   tone_mismatch: 'tone mismatch',
 };
 
-const QcBadge: React.FC<{ qc?: AutopilotVariantQc }> = ({ qc }) => {
+const QcBadge: React.FC<{
+  qc?: AutopilotVariantQc;
+  expanded?: boolean;
+  onToggle?: () => void;
+}> = ({ qc, expanded = false, onToggle }) => {
   if (!qc || qc.checked <= 0) return null;
+  const hasDetails = Boolean(onToggle && qc.clips && qc.clips.length > 0);
+  const chevron = hasDetails ? (
+    <span className="ml-1 text-[9px] opacity-75" aria-hidden="true">{expanded ? '▲' : '▼'}</span>
+  ) : null;
+
+  let toneClass = 'bg-emerald-900/25 text-emerald-400 border-emerald-800/50 hover:bg-emerald-900/40';
+  let label = `QC ✓ ${qc.passed}/${qc.checked}`;
+  let title = `All ${qc.checked} clip${qc.checked === 1 ? '' : 's'} passed automated audio & visual QC`;
+
   if (qc.warned > 0) {
     const reasons = (qc.issues || []).map((c) => QC_ISSUE_LABEL[c] || c).join(', ');
-    const title = reasons
+    toneClass = 'bg-amber-900/40 text-amber-300 border-amber-700/60 hover:bg-amber-900/60';
+    label = `⚠ Review${qc.warned > 1 ? ` (${qc.warned}/${qc.checked})` : ''}`;
+    title = reasons
       ? `Suggested review (${qc.warned}/${qc.checked} clips): ${reasons}`
       : `Suggested review (${qc.warned}/${qc.checked} clips)`;
+  } else if (qc.retried > 0) {
+    toneClass = 'bg-emerald-900/35 text-emerald-300 border-emerald-700/60 hover:bg-emerald-900/50';
+    label = `QC ✓ ${qc.passed}/${qc.checked} (${qc.retried} retried)`;
+    title = `All ${qc.checked} clip${qc.checked === 1 ? '' : 's'} passed QC (${qc.retried} auto-retried)`;
+  }
+
+  const baseClass = `inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium border flex-shrink-0 transition-colors ${toneClass}`;
+  if (hasDetails) {
     return (
-      <span
-        title={title}
-        className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-900/40 text-amber-300 border border-amber-700/60 flex-shrink-0"
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={expanded}
+        title={`${title} — click to ${expanded ? 'hide' : 'view'} per-shot details`}
+        className={`${baseClass} cursor-pointer`}
       >
-        ⚠ Review{qc.warned > 1 ? ` (${qc.warned})` : ''}
-      </span>
+        {label}{chevron}
+      </button>
     );
   }
-  if (qc.retried > 0) {
-    return (
-      <span
-        title={`All ${qc.checked} clip${qc.checked === 1 ? '' : 's'} passed QC (${qc.retried} auto-retried)`}
-        className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-900/35 text-emerald-300 border border-emerald-700/60 flex-shrink-0"
-      >
-        QC ✓ ({qc.retried} retried)
-      </span>
-    );
-  }
+  return <span title={title} className={baseClass}>{label}</span>;
+};
+
+const QcDetailsPanel: React.FC<{ qc?: AutopilotVariantQc; compact?: boolean }> = ({ qc, compact = false }) => {
+  if (!qc?.clips?.length) return null;
   return (
-    <span
-      title={`All ${qc.checked} clip${qc.checked === 1 ? '' : 's'} passed automated audio & visual QC`}
-      className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-900/25 text-emerald-400 border border-emerald-800/50 flex-shrink-0"
-    >
-      QC ✓
-    </span>
+    <div className={compact
+      ? 'mt-2 rounded-lg bg-gray-900/70 border border-gray-700/80 px-3 py-2.5 space-y-2'
+      : 'border-t border-gray-800 bg-gray-950/70 px-3 py-2.5 space-y-2'}>
+      <div className="flex items-center justify-between text-[11px] text-gray-400">
+        <span className="font-medium text-gray-300">
+          Clip QC Report ({qc.passed}/{qc.checked} passed{qc.retried > 0 ? ` · ${qc.retried} retried` : ''})
+        </span>
+        <span className="text-[10px] text-gray-500">FFmpeg Audio + Gemini 4</span>
+      </div>
+      <ul className="space-y-1.5">
+        {qc.clips.map((c) => {
+          const timeRange = c.startTime && c.endTime
+            ? `${c.startTime}–${c.endTime}`
+            : (c.duration > 0 ? `${c.duration}s` : '');
+          return (
+            <li key={c.idx} className="rounded-md bg-gray-900/80 border border-gray-800 px-2.5 py-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-medium text-gray-200">Shot {c.idx + 1}</span>
+                  {timeRange && <span className="text-[10px] text-gray-500">{timeRange}</span>}
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {c.pass ? (
+                    <span className="text-[10px] font-medium text-emerald-400">
+                      ✓ Pass{c.retries > 0 ? ` (after ${c.retries} retry)` : ''}
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-medium text-amber-300">
+                      ⚠ Review{c.retries > 0 ? ` (${c.retries} retry)` : ''}
+                    </span>
+                  )}
+                </div>
+              </div>
+              {c.repairedIssues.length > 0 && (
+                <div className="mt-1 flex items-center gap-1 flex-wrap">
+                  <span className="text-[10px] text-emerald-400/80">Auto-fixed:</span>
+                  {c.repairedIssues.map((code) => (
+                    <span key={code} className="px-1.5 py-0.2 rounded bg-emerald-950/70 border border-emerald-800/50 text-[10px] text-emerald-300">
+                      {QC_ISSUE_LABEL[code] || code}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {!c.pass && c.issues.length > 0 && (
+                <div className="mt-1 flex items-center gap-1 flex-wrap">
+                  {c.issues.map((code) => (
+                    <span key={code} className="px-1.5 py-0.2 rounded bg-amber-950/70 border border-amber-700/60 text-[10px] text-amber-300">
+                      {QC_ISSUE_LABEL[code] || code}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {c.summary && (
+                <p className="mt-1 text-[11px] text-gray-400 leading-relaxed">{c.summary}</p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
   );
 };
 
@@ -393,6 +468,10 @@ const Autopilot: React.FC = () => {
   const [dialoguePacing, setDialoguePacing] = useState<DialoguePacking>('Normal');
   const [toneMode, setToneMode] = useState<ToneMode>('auto');
   const [targetRatio, setTargetRatio] = useState<TargetAspectRatio>('16:9');
+  const [expandedQc, setExpandedQc] = useState<Record<string, boolean>>({});
+  const toggleQc = useCallback((key: string) => {
+    setExpandedQc((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
   const [layoutType, setLayoutType] = useState<LayoutType>('classic-pip');
   const [pipPlacement, setPipPlacement] = useState<PipPlacement>('bottom-left');
   const [stackedPlacement, setStackedPlacement] = useState<StackedPlacement>('left');
@@ -428,6 +507,7 @@ const Autopilot: React.FC = () => {
   const [restoring, setRestoring] = useState(true);
   const commitRegen = useCallback((_n: string, v: string) => setRegenPrompt(v), []);
   const ownAvatarInput = useRef<HTMLInputElement>(null);
+  useEffect(() => { setExpandedQc({}); }, [jobId]);
 
   // Object URLs have to be revoked or the blob leaks for the page's lifetime.
   useEffect(() => {
@@ -1103,24 +1183,31 @@ const Autopilot: React.FC = () => {
           </div>
 
           <ul className="divide-y divide-gray-700/60">
-            {job.variants.map((v) => (
-              <li key={v.idx} className="py-3 flex items-center gap-4">
-                <span className="text-xs text-gray-500 w-16 flex-shrink-0">{videoName(v.idx, v.gameplayIdx ?? 0)}</span>
-                <span className={`text-sm flex-shrink-0 w-32 ${
-                  v.stage === 'done' ? 'text-google-blue'
-                    : v.stage === 'failed' ? 'text-google-red' : 'text-gray-300'
-                }`}>
-                  {STAGE_LABEL[v.stage] || v.stage}
-                </span>
-                <span className="text-xs text-gray-500 flex-shrink-0 w-20">
-                  {v.shots > 0 ? `${v.clipsReady}/${v.shots}` : '—'}
-                </span>
-                <QcBadge qc={v.qc} />
-                <span className="text-xs text-gray-500 truncate flex-1" title={v.error || undefined}>
-                  {v.error || ''}
-                </span>
-              </li>
-            ))}
+            {job.variants.map((v) => {
+              const rowKey = `step3-${v.idx}`;
+              const isOpen = Boolean(expandedQc[rowKey]);
+              return (
+                <li key={v.idx} className="py-3">
+                  <div className="flex items-center gap-4">
+                    <span className="text-xs text-gray-500 w-16 flex-shrink-0">{videoName(v.idx, v.gameplayIdx ?? 0)}</span>
+                    <span className={`text-sm flex-shrink-0 w-32 ${
+                      v.stage === 'done' ? 'text-google-blue'
+                        : v.stage === 'failed' ? 'text-google-red' : 'text-gray-300'
+                    }`}>
+                      {STAGE_LABEL[v.stage] || v.stage}
+                    </span>
+                    <span className="text-xs text-gray-500 flex-shrink-0 w-20">
+                      {v.shots > 0 ? `${v.clipsReady}/${v.shots}` : '—'}
+                    </span>
+                    <QcBadge qc={v.qc} expanded={isOpen} onToggle={() => toggleQc(rowKey)} />
+                    <span className="text-xs text-gray-500 truncate flex-1" title={v.error || undefined}>
+                      {v.error || ''}
+                    </span>
+                  </div>
+                  {isOpen && <QcDetailsPanel qc={v.qc} compact />}
+                </li>
+              );
+            })}
           </ul>
 
           {job.qc && job.qc.checked > 0 && (
@@ -1163,13 +1250,15 @@ const Autopilot: React.FC = () => {
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                   {items.map((o) => {
                     const variantQc = job.variants.find((v) => v.idx === o.idx)?.qc;
+                    const cardKey = `step4-${o.idx}`;
+                    const isOpen = Boolean(expandedQc[cardKey]);
                     return (
                       <div key={o.idx} className="bg-gray-900 rounded-xl border border-gray-700 overflow-hidden">
                         <video src={o.url} controls preload="metadata" className="w-full bg-black" />
                         <div className="p-3 flex items-center justify-between gap-3">
                           <div className="flex items-center gap-2 min-w-0">
                             <span className="text-xs text-gray-400">{videoName(o.idx, o.gameplayIdx ?? 0)}</span>
-                            <QcBadge qc={variantQc} />
+                            <QcBadge qc={variantQc} expanded={isOpen} onToggle={() => toggleQc(cardKey)} />
                           </div>
                           <a href={o.downloadUrl || o.url}
                              download={o.downloadName || `video-${o.idx + 1}.mp4`}
@@ -1177,6 +1266,7 @@ const Autopilot: React.FC = () => {
                             Download
                           </a>
                         </div>
+                        {isOpen && <QcDetailsPanel qc={variantQc} />}
                       </div>
                     );
                   })}

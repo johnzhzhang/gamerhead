@@ -1053,6 +1053,30 @@ test('applyClip records per-clip QC metadata, updates trimmed dialogue, and roll
         retried: 2,
         warned: 1,
         issues: ['tone_mismatch'],
+        clips: [
+            {
+                idx: 0,
+                startTime: '0:00',
+                endTime: '0:08',
+                duration: 8,
+                pass: true,
+                retries: 1,
+                issues: [],
+                repairedIssues: ['speech_cutoff'],
+                summary: 'Passed on retry.',
+            },
+            {
+                idx: 1,
+                startTime: '0:00',
+                endTime: '0:08',
+                duration: 8,
+                pass: false,
+                retries: 1,
+                issues: ['tone_mismatch'],
+                repairedIssues: [],
+                summary: 'Still slightly upbeat.',
+            },
+        ],
     });
     assert.deepStrictEqual(view.qc, {
         checked: 2,
@@ -1072,6 +1096,7 @@ test('summarise stays backward-compatible with legacy Datastore jobs lacking cli
         retried: 0,
         warned: 0,
         issues: [],
+        clips: [],
     });
     assert.deepStrictEqual(view.qc, { checked: 0, passed: 0, retried: 0, warned: 0 });
 });

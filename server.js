@@ -4366,7 +4366,9 @@ const startServer = async () => {
         // SPA Fallback
         app.get('*', (req, res) => {
             if (fs.existsSync(indexHtmlPath)) {
-                // No API key injection needed — using Vertex AI via server-side proxy
+                // Prevent browsers from serving a stale index.html after a new
+                // Cloud Run revision deploys (hashed JS/CSS assets remain cached 1y).
+                res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
                 res.sendFile(indexHtmlPath);
             } else {
                 res.status(500).send("Server Error: Build Output Missing. Check build logs.");

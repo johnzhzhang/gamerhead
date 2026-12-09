@@ -67,7 +67,7 @@ test('buildAvatarPrompt prioritizes outdoor/mobile user prompt even when dropdow
 test('buildClipVideoPrompt preserves outdoor phone setting from avatarPrompt even if dropdown is PC', () => {
     const p = buildClipVideoPrompt({
         segment: {
-            duration: 14,
+            duration: 8,
             sceneMood: 'cozy_warm',
             vocalTone: 'warm and conversational',
             facialExpression: 'relaxed attentive look',
@@ -77,10 +77,11 @@ test('buildClipVideoPrompt preserves outdoor phone setting from avatarPrompt eve
         gamingDevice: 'PC',
         avatarPrompt: '在广场上手持手机',
     });
-    assert.match(p, /LIVE-ACTION FOOTAGE ONLY/i);
+    assert.match(p, /Live-action video generated from the start frame/i);
     assert.doesNotMatch(p, /WEBCAM FOOTAGE ONLY/i);
     assert.doesNotMatch(p, /keyboard and mouse/i);
     assert.match(p, /ONLY the plain back of the phone is visible/i);
+    assert.match(p, /never repeat any word or phrase/i);
 });
 
 test('buildAvatarPrompt adds chroma-key green screen and stronger retry emphasis', () => {
@@ -154,24 +155,32 @@ test('buildAutopilotScriptPrompt encodes exact shot schedule, budgets, and mood 
     assert.match(prompt, /TOTAL = 30s, 2 shots/);
     assert.match(prompt, /Shot 1 \(0:00–0:15, EXACT duration=15s\)/);
     assert.match(prompt, /Shot 2 \(0:15–0:30, EXACT duration=15s\)/);
-    assert.match(prompt, /HARD MAX \d+ English words/);
+    assert.match(prompt, /MUST be \d+–\d+ English words/);
     assert.match(prompt, /dramatic_sad/);
     assert.match(prompt, /NEVER turn, tilt, or hold up the phone screen/i);
     assert.match(prompt, /NEVER describe pointing down/i);
 });
 
-test('buildTightenDialoguePrompt targets only the violating shots and marks final CTA shot', () => {
+test('buildTightenDialoguePrompt targets only violating shots for both too_long and too_short', () => {
     const segments = [
         { id: 1, duration: 4, sceneMood: 'cozy_warm', dialogue: 'Too many dense multi syllable combination words here right now today' },
         { id: 2, duration: 10, sceneMood: 'relieved_hopeful', dialogue: 'Download now!' },
     ];
     const p = buildTightenDialoguePrompt(segments, [{
-        idx: 0, id: 1, duration: 4, words: 10, syllables: 19, cjkChars: 0,
-        targetWords: 6, maxWords: 7, maxSyllables: 11, maxCjkChars: 11,
+        idx: 0, id: 1, duration: 4, direction: 'too_long', words: 10, syllables: 19, cjkChars: 0,
+        minWords: 5, targetWords: 7, maxWords: 8, maxSyllables: 12, minCjkChars: 8, maxCjkChars: 12,
     }], 'Normal');
     assert.match(p, /Shot 1 \(4s/);
-    assert.match(p, /≤7 words AND ≤11 syllables/);
+    assert.match(p, /SHORTEN/);
+    assert.match(p, /5–8 words.*≤12 syllables/);
     assert.doesNotMatch(p, /Shot 2/);
+
+    const pShort = buildTightenDialoguePrompt(segments, [{
+        idx: 1, id: 2, duration: 10, direction: 'too_short', words: 2, syllables: 3, cjkChars: 0,
+        minWords: 19, targetWords: 23, maxWords: 25, maxSyllables: 38, minCjkChars: 27, maxCjkChars: 37,
+    }], 'Normal');
+    assert.match(pShort, /EXPAND slightly/);
+    assert.match(pShort, /FINAL SHOT/);
 });
 
 // ── mood & clip video prompt ─────────────────────────────────────────────────
@@ -202,19 +211,20 @@ test('buildClipVideoPrompt enforces anti-smiling and vocal cue tag for serious s
         toneMode: 'auto',
     });
 
-    assert.match(prompt, /ANTI-CHEERFUL CONSTRAINT:.*DO NOT smile/i);
+    assert.match(prompt, /do not smile, grin, laugh/i);
     assert.match(prompt, /\[deeply worried, empathetic, urgent\] Oh no, she is freezing/);
-    assert.match(prompt, /ZERO OVERLAYS OR UI:.*NO URLs.*NO download buttons.*NO ad popups/i);
+    assert.match(prompt, /Clean real-world footage only:.*no URLs.*no download buttons.*no ad popups/i);
     assert.match(prompt, /ONLY the plain back of the phone is visible/i);
     assert.doesNotMatch(prompt, /holds up the phone screen/i);
     assert.doesNotMatch(prompt, /points down/i);
-    assert.match(prompt, /Exact clip length is 14 seconds/);
+    assert.match(prompt, /14s clip/);
+    assert.match(prompt, /never repeat any word or phrase/i);
 });
 
 test('buildClipVideoPrompt softens framing on RAI retry without dropping anti-UI guards', () => {
     const retryPrompt = buildClipVideoPrompt({
         segment: {
-            duration: 15,
+            duration: 10,
             sceneMood: 'cozy_warm',
             vocalTone: 'warm and friendly',
             facialExpression: 'relaxed attentive look',
@@ -226,6 +236,6 @@ test('buildClipVideoPrompt softens framing on RAI retry without dropping anti-UI
         softened: true,
     });
     assert.match(retryPrompt, /relaxed medium waist-up/i);
-    assert.match(retryPrompt, /ZERO OVERLAYS OR UI/);
-    assert.doesNotMatch(retryPrompt, /ANTI-CHEERFUL CONSTRAINT/);
+    assert.match(retryPrompt, /Clean real-world footage only/);
+    assert.doesNotMatch(retryPrompt, /do not smile, grin, laugh/i);
 });

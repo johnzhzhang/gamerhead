@@ -878,12 +878,21 @@ const AUTOPILOT_MAX_BATCH = Math.max(1, Number(process.env.AUTOPILOT_MAX_BATCH) 
 const AUTOPILOT_CONCURRENCY = Math.max(1, Number(process.env.AUTOPILOT_CONCURRENCY) || 8);
 const AUTOPILOT_COMPOSE_CONCURRENCY = Math.max(1, Number(process.env.AUTOPILOT_COMPOSE_CONCURRENCY) || 2);
 const AUTOPILOT_MAX_CLIPS_PER_JOB = Math.max(1, Number(process.env.AUTOPILOT_MAX_CLIPS_PER_JOB) || 60);
-// Maximum length of one planned Autopilot shot (15 s on Gemini Omni 1.2 Flash).
-// Recordings <= 15 s render as a single continuous shot; 30 s / 45 s / 60 s+
-// recordings split into balanced <= 15 s windows.
+// Maximum length of one planned Autopilot shot.
+// Default 10 s on Omni 1.2 Flash (empirically verified: 7–10 s clips deliver
+// verbatim continuous speech with zero pauses/repetition, while 15 s clips tend
+// to finish speech at ~8–10 s and fill the remaining seconds with freezes or
+// looped phrases). Still overridable up to 15 s via AUTOPILOT_MAX_CLIP_SECONDS.
+const DEFAULT_AUTOPILOT_MAX_CLIP = Math.min(10, maxDurationForVideoModel(VIDEO_MODEL_DEFAULT));
 const AUTOPILOT_MAX_CLIP_SECONDS = Math.min(
     maxDurationForVideoModel(VIDEO_MODEL_DEFAULT),
-    Math.max(4, Number(process.env.AUTOPILOT_MAX_CLIP_SECONDS) || maxDurationForVideoModel(VIDEO_MODEL_DEFAULT))
+    Math.max(4, Number(process.env.AUTOPILOT_MAX_CLIP_SECONDS) || DEFAULT_AUTOPILOT_MAX_CLIP)
+);
+
+const isRaiBlockError = (code, message) => (
+    code === 'content_blocked'
+    || code === 'prohibited_content'
+    || /content_blocked|prohibited_content|Responsible AI|safety|reputational harm/i.test(String(message || ''))
 );
 // Veo is kept as the safety net (it honours personGeneration: allow_adult, the
 // only rescue for Omni's non-deterministic block on photorealistic people), but
@@ -1778,7 +1787,7 @@ apiRouter.get('/gemini/video-operation', async (req, res) => {
                 // Omni a few times, then fall through to Veo (more permissive via
                 // personGeneration: allow_adult). The client keeps polling the
                 // handle we hand back, so the whole retry is transparent.
-                const isBlocked = failure.code === 'content_blocked' || /Responsible AI|content_blocked/i.test(failure.message);
+                const isBlocked = isRaiBlockError(failure.code, failure.message);
                 if (isBlocked) {
                     const job = await loadVideoJob(name);
                     if (job) {
@@ -2695,7 +2704,7 @@ const generateAutopilotScript = async (job, variantIdx) => {
 
     const plannedDurations = (gameplaySecs && gameplaySecs > 0)
         ? planShotDurations(gameplaySecs, { maxShot, minShot, step })
-        : (isVeoPrimary ? [8, 6] : [Math.min(14, maxShot)]);
+        : (isVeoPrimary ? [8, 6] : [Math.min(10, maxShot)]);
     const pacing = ['Slow', 'Normal', 'Fast'].includes(s.dialoguePacing) ? s.dialoguePacing : 'Normal';
     const shotPlan = buildShotPlan(plannedDurations, pacing);
     const target = plannedDurations.reduce((a, b) => a + b, 0);
@@ -2818,7 +2827,7 @@ const generateAutopilotScript = async (job, variantIdx) => {
         const fit = checkDialogueFit(fitted, pacing);
         if (fit.ok) break;
         console.log(
-            `[Autopilot] ${job.id} v${variantIdx} dialogue over budget (pass ${pass}): `
+            `[Autopilot] ${job.id} v${variantIdx} dialogue outside target range (pass ${pass}): `
             + fit.violations.map((v) => `shot ${v.id}: ${v.reason}`).join('; ')
         );
         try {
@@ -2827,7 +2836,7 @@ const generateAutopilotScript = async (job, variantIdx) => {
                 contents: [{ role: 'user', parts: [{ text: buildTightenDialoguePrompt(fitted, fit.violations, pacing) }] }],
                 config: {
                     ...scriptThinkingConfig(GEMINI_SCRIPT_MODEL, 'LOW'),
-                    systemInstruction: 'You tighten spoken video dialogue to strictly satisfy word and syllable budgets while keeping the exact emotional mood and call to action. Return JSON only.',
+                    systemInstruction: 'You adjust spoken video dialogue to land strictly inside the target min-max word and syllable budget (neither cut off nor leaving silent stalls) while keeping the exact emotional mood and call to action. Return JSON only.',
                     responseMimeType: 'application/json',
                     responseSchema: {
                         type: Type.ARRAY,
@@ -2984,10 +2993,9 @@ const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
             return { gcsUri, usedVeo: started.api === 'veo' };
         } catch (err) {
             lastErr = err;
-            const blocked = err.code === 'content_blocked'
-                || /content_blocked|safety/i.test(err.message || '');
+            const blocked = isRaiBlockError(err.code, err.message);
             if (!blocked) break;
-            console.warn(`[Autopilot] ${job.id} v${variantIdx} clip ${clipIdx} blocked, attempt ${attempt}/${maxOmniAttempts}`);
+            console.warn(`[Autopilot] ${job.id} v${variantIdx} clip ${clipIdx} blocked (${err.code || 'rai'}), attempt ${attempt}/${maxOmniAttempts}`);
         }
     }
 
@@ -3670,7 +3678,7 @@ apiRouter.post('/autopilot/jobs', autopilotOnly, async (req, res) => {
         }
         await saveJob(job);
 
-        const estClipsPerVariant = AUTOPILOT_MAX_CLIP_SECONDS >= 15 ? 2 : 4;
+        const estClipsPerVariant = AUTOPILOT_MAX_CLIP_SECONDS >= 10 ? 2 : 4;
         const plannedClips = job.variants.length * estClipsPerVariant;
         console.log(`[Autopilot] created ${job.id} (${job.variants.length} videos: `
             + `${recordings.length || 1} recording(s) × ${check.spec.variantCount}) for ${owner}`);

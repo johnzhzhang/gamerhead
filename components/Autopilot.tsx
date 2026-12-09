@@ -494,7 +494,7 @@ const Autopilot: React.FC = () => {
     ? `R${gi + 1} · ${(idx % perRecording) + 1}`
     : `Video ${idx + 1}`);
   const totalVideos = variantCount * recordingCount;
-  const estClipsPerVideo = (config?.maxClipSeconds ?? 15) >= 15 ? 2 : 4;
+  const estClipsPerVideo = (config?.maxClipSeconds ?? 10) >= 10 ? 2 : 4;
   const estimatedClips = totalVideos * estClipsPerVideo;
   const overBatch = !!config && totalVideos > config.maxBatch;
 

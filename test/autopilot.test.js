@@ -314,22 +314,27 @@ test('a script that already fits is returned as is', () => {
     assert.deepStrictEqual(out.map((s) => s.duration), [8, 8, 8, 6]);
 });
 
-// ── Omni 1.2 shot planning (short 15s AND long 30s / 45s / 60s / 90s+) ───────
+// ── Omni 1.2 shot planning (short 10s/15s AND long 30s / 45s / 60s / 90s+) ───
 
-test('planShotDurations produces 1 continuous shot for <=15s and balanced windows for 30s-120s+', () => {
-    assert.deepStrictEqual(planShotDurations(14.613), [14], '14.6s → single 14s shot (no cuts)');
-    assert.deepStrictEqual(planShotDurations(15.03), [15], '15.0s → single 15s shot');
-    assert.deepStrictEqual(planShotDurations(16.0), [15], '16s snaps to 15s instead of adding a 2nd clip for 1s');
-    assert.deepStrictEqual(planShotDurations(20.0), [10, 10], '20s → two balanced 10s shots');
-    assert.deepStrictEqual(planShotDurations(25.0), [13, 12], '25s → 13+12');
-    assert.deepStrictEqual(planShotDurations(30.0), [15, 15], '30s → two 15s shots');
-    assert.deepStrictEqual(planShotDurations(31.381), [15, 15], '31.4s snaps to 15+15 without a tiny tail shot');
-    assert.deepStrictEqual(planShotDurations(45.0), [15, 15, 15], '45s → three 15s shots');
-    assert.deepStrictEqual(planShotDurations(60.0), [15, 15, 15, 15], '60s → four 15s shots');
-    assert.deepStrictEqual(planShotDurations(90.0), [15, 15, 15, 15, 15, 15], '90s → six 15s shots');
-    assert.deepStrictEqual(planShotDurations(120.0), [15, 15, 15, 15, 15, 15, 15, 15], '120s → eight 15s shots');
+test('planShotDurations defaults to <=10s sweet spot (15s → [8,7], 30s → [10,10,10], 60s → 6x10s) and still supports 15s override', () => {
+    assert.deepStrictEqual(planShotDurations(8.0), [8], '8s → single 8s shot');
+    assert.deepStrictEqual(planShotDurations(10.0), [10], '10s → single 10s shot');
+    assert.deepStrictEqual(planShotDurations(11.0), [10], '11s snaps to 10s instead of adding a 2nd clip for 1s');
+    assert.deepStrictEqual(planShotDurations(14.613), [7, 7], '14.6s → two balanced 7s shots (both <=8s & Veo-rescuable)');
+    assert.deepStrictEqual(planShotDurations(15.03), [8, 7], '15.0s → 8+7s (no 4s stubs, no 15s dead-air loops)');
+    assert.deepStrictEqual(planShotDurations(20.0), [10, 10], '20s → two 10s shots');
+    assert.deepStrictEqual(planShotDurations(25.0), [9, 8, 8], '25s → 9+8+8');
+    assert.deepStrictEqual(planShotDurations(30.0), [10, 10, 10], '30s → three 10s shots');
+    assert.deepStrictEqual(planShotDurations(31.381), [10, 10, 10], '31.4s snaps to 10+10+10 without a 1s tail');
+    assert.deepStrictEqual(planShotDurations(45.0), [9, 9, 9, 9, 9], '45s → five 9s shots');
+    assert.deepStrictEqual(planShotDurations(60.0), [10, 10, 10, 10, 10, 10], '60s → six 10s shots');
+    assert.deepStrictEqual(planShotDurations(90.0), [10, 10, 10, 10, 10, 10, 10, 10, 10], '90s → nine 10s shots');
     assert.deepStrictEqual(planShotDurations(4.0), [4], '4s → single 4s shot');
     assert.strictEqual(planShotDurations(0), null);
+
+    // Explicit maxShot=15 override still works for callers who opt in.
+    assert.deepStrictEqual(planShotDurations(15.03, { maxShot: 15 }), [15]);
+    assert.deepStrictEqual(planShotDurations(30.0, { maxShot: 15 }), [15, 15]);
 });
 
 test('planShotDurations supports legacy Veo 4/6/8s step=2 mode without tiny stubs', () => {
@@ -339,16 +344,16 @@ test('planShotDurations supports legacy Veo 4/6/8s step=2 mode without tiny stub
 });
 
 test('buildShotPlan builds contiguous timestamps and budgets for multi-shot long videos', () => {
-    const plan = buildShotPlan([15, 15, 15], 'Normal');
+    const plan = buildShotPlan([10, 10, 10], 'Normal');
     assert.deepStrictEqual(
         plan.map((s) => [s.id, s.startTime, s.endTime, s.duration]),
         [
-            [1, '0:00', '0:15', 15],
-            [2, '0:15', '0:30', 15],
-            [3, '0:30', '0:45', 15],
+            [1, '0:00', '0:10', 10],
+            [2, '0:10', '0:20', 10],
+            [3, '0:20', '0:30', 10],
         ],
     );
-    assert.ok(plan.every((s) => s.budget.maxWords >= 25 && s.budget.maxWords <= 34));
+    assert.ok(plan.every((s) => s.budget.minWords >= 16 && s.budget.maxWords <= 28));
 });
 
 test('fitSegmentsToTotal supports Omni 1.2 continuous 3..15s step=1 fitting', () => {
@@ -361,9 +366,9 @@ test('fitSegmentsToTotal supports Omni 1.2 continuous 3..15s step=1 fitting', ()
     assert.deepStrictEqual(stretched.map((s) => [s.startTime, s.endTime]), [['0:00', '0:15'], ['0:15', '0:30']]);
 });
 
-// ── syllable & speech budget gate (anti-cutoff) ──────────────────────────────
+// ── two-sided syllable & speech budget gate (anti-cutoff AND anti-repeat) ────
 
-test('syllable estimation flags dense multi-syllable lines from real cutoff incidents', () => {
+test('checkDialogueFit flags both over-long cutoff lines and under-filled stall/repeat lines', () => {
     assert.ok(estimateWordSyllables('combination') >= 4);
     assert.ok(estimateWordSyllables('ingredients') >= 3);
     assert.strictEqual(estimateWordSyllables('cat'), 1);
@@ -374,25 +379,39 @@ test('syllable estimation flags dense multi-syllable lines from real cutoff inci
         { id: 1, duration: 4, dialogue: 'Forget everything else, merge fresh ingredients to cook recipes fast.' },
         { id: 2, duration: 4, dialogue: 'Rebuild this charming coastal town one satisfying order at a time.' },
     ];
-    const check = checkDialogueFit(denseFourSec, 'Normal');
-    assert.strictEqual(check.ok, false, 'dense 4s lines must be flagged before clip render');
-    assert.strictEqual(check.violations.length, 2);
+    const overCheck = checkDialogueFit(denseFourSec, 'Normal');
+    assert.strictEqual(overCheck.ok, false, 'dense 4s lines must be flagged as too_long');
+    assert.strictEqual(overCheck.violations.length, 2);
+    assert.ok(overCheck.violations.every((v) => v.direction === 'too_long'));
 
-    // Properly tightened lines (plus vocal tags that must NOT count toward speech).
+    // Real 15-second shot with only 27 words that caused 5s dead air + repetition on Omni 1.2.
+    const sparseFifteenSec = [
+        { id: 1, duration: 15, dialogue: 'Oh no, they are freezing! Save that baby and fix their house. Tap below to download Gossip Harbor and get your new player package right now.' },
+    ];
+    const underCheck = checkDialogueFit(sparseFifteenSec, 'Normal');
+    assert.strictEqual(underCheck.ok, false, 'under-filled 15s line must be flagged as too_short');
+    assert.strictEqual(underCheck.violations[0].direction, 'too_short');
+
+    // Empirically verified 8s (19 words) & 10s (24 words) lines that deliver verbatim
+    // with zero cutoffs, zero pauses, and zero repetition on Omni 1.2.
     const safeLines = [
-        { id: 1, duration: 4, dialogue: '[Warm, calm] Merge fresh food and cook fast.' },
-        { id: 2, duration: 14, dialogue: '[Empathetic, worried] Look at them freezing in the snow. Merge warm meals, fix the diner, and help them rebuild today.' },
+        { id: 1, duration: 8, dialogue: '[Concerned, urgent] Whoa, look at this freezing storm in the game! She needs help fast to fix that broken diner.' },
+        { id: 2, duration: 10, dialogue: '[Warm, earnest] Help her merge warm food, fix up the cozy harbor diner, and tap below to grab your free starter pack right now.' },
     ];
     const okCheck = checkDialogueFit(safeLines, 'Normal');
-    assert.strictEqual(okCheck.ok, true, `expected safe lines to pass, got: ${JSON.stringify(okCheck.violations)}`);
+    assert.strictEqual(okCheck.ok, true, `expected calibrated 8s/10s lines to pass, got: ${JSON.stringify(okCheck.violations)}`);
 });
 
-test('checkDialogueFit handles CJK character budgets cleanly', () => {
+test('checkDialogueFit handles CJK character budgets (both too_short and too_long)', () => {
     const budget = speechBudgetFor(6, 'Normal');
-    const ok = checkDialogueFit([{ id: 1, duration: 6, dialogue: '快帮他们渡过难关，马上下载免费玩。' }], 'Normal');
+    const ok = checkDialogueFit([{ id: 1, duration: 6, dialogue: '快帮他们渡过难关，马上点击下方下载免费玩吧。' }], 'Normal');
     assert.strictEqual(ok.ok, true);
     const over = checkDialogueFit([{ id: 1, duration: 6, dialogue: '这是一个非常长而且绝对会在六秒镜头结束前被无情截断的中文配音测试台词请立刻缩短它' }], 'Normal');
     assert.strictEqual(over.ok, false);
+    assert.strictEqual(over.violations[0].direction, 'too_long');
+    const under = checkDialogueFit([{ id: 1, duration: 10, dialogue: '太冷了，快来帮她。' }], 'Normal');
+    assert.strictEqual(under.ok, false);
+    assert.strictEqual(under.violations[0].direction, 'too_short');
     assert.ok(estimateSyllables('测试台词') === 4);
     assert.ok(budget.maxCjkChars > 10);
 });

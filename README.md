@@ -157,7 +157,7 @@ gcloud beta iap web add-iam-policy-binding \
 | `AUTOPILOT_CONCURRENCY` | no | Clips generated in parallel, per instance. Defaults to `8`. See [Measured batch times](#measured-batch-times). |
 | `AUTOPILOT_COMPOSE_CONCURRENCY` | no | Parallel ffmpeg composites. Defaults to `2`; bounded by container CPU. |
 | `AUTOPILOT_MAX_CLIPS_PER_JOB` | no | Cost breaker: refuses a job that would need more clips than this. Defaults to `60`. |
-| `AUTOPILOT_MAX_CLIP_SECONDS` | no | Maximum duration of one planned Autopilot shot (4–15 s, capped by `VIDEO_MODEL`). Defaults to `15` on Omni 1.2 so ≤15 s recordings run as 1 continuous shot and 30 s / 60 s+ recordings split into balanced ≤15 s windows. |
+| `AUTOPILOT_MAX_CLIP_SECONDS` | no | Maximum duration of one planned Autopilot shot (4–15 s, capped by `VIDEO_MODEL`). Defaults to `10` on Omni 1.2 (empirical sweet spot for verbatim zero-repeat speech: 15 s → `[8, 7]`, 30 s → `[10, 10, 10]`, 60 s → `6×10 s`). |
 | `AUTOPILOT_VEO_CLIP_BUDGET` | no | How many clips of one batch may fall through to pay-as-you-go Veo (for ≤8 s clips). Defaults to 25% of the batch, minimum 4. |
 | `AUTOPILOT_UPLOAD_MAX_BYTES` | no | Gameplay upload ceiling. Defaults to 250 MB. |
 | `GREENSCREEN_RETRIES` | no | Re-rolls allowed when an avatar comes back without a usable green screen (background removal only). Defaults to `2`. |

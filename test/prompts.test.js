@@ -6,6 +6,7 @@ import {
     SERIOUS_MOODS,
     resolveEffectiveDevice,
     buildAvatarPrompt,
+    buildMoodStartFramePrompt,
     sanitizeActionPrompt,
     buildAutopilotScriptPrompt,
     buildTightenDialoguePrompt,
@@ -260,4 +261,42 @@ test('buildClipVideoPrompt injects targeted QC refinement lines on QC retry', ()
     assert.match(qcRetryPrompt, /Quality refinements for this take:/);
     assert.match(qcRetryPrompt, /plain back case is visible/);
     assert.match(qcRetryPrompt, /genuinely serious, concerned/);
+});
+
+test('buildMoodStartFramePrompt preserves identity/scene/green-screen and enforces zero smiling', () => {
+    const p = buildMoodStartFramePrompt({
+        userPrompt: '在广场上手持手机',
+        gamingDevice: 'PC',
+        removeBackground: false,
+    });
+    assert.match(p, /EXPRESSION-ONLY REFINEMENT/i);
+    assert.match(p, /ZERO smiling/i);
+    assert.match(p, /ONLY the plain back of the phone is visible/i);
+    assert.match(p, /在广场上手持手机/);
+
+    const green = buildMoodStartFramePrompt({
+        userPrompt: 'A gamer at desk',
+        gamingDevice: 'PC',
+        removeBackground: true,
+        retryAttempt: 1,
+    });
+    assert.match(green, /#00FF00/);
+    assert.match(green, /RETRY EMPHASIS/);
+});
+
+test('buildClipVideoPrompt switches opening instruction cleanly for Omni 1.2 video extend', () => {
+    const ext = buildClipVideoPrompt({
+        segment: {
+            duration: 9,
+            sceneMood: 'urgent_crisis',
+            vocalTone: 'worried and urgent',
+            facialExpression: 'furrowed brows',
+            prompt: 'Keeps concerned gaze forward.',
+            dialogue: 'Hurry and fix that broken cabin door right away.',
+        },
+        gamingDevice: 'Mobile (Vertical)',
+        isExtension: true,
+    });
+    assert.match(ext, /Seamlessly continue directly from the final frame and voice of the input video/i);
+    assert.match(ext, /zero jump cut/i);
 });

@@ -17,7 +17,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import NeonButton from './NeonButton';
 import { TextField, TextArea } from './TextInput';
 import type {
-  DialoguePacking, GamingDevice, LayoutType, PipPlacement, StackedPlacement, TargetAspectRatio,
+  DialoguePacking, GamingDevice, LayoutType, PipPlacement, StackedPlacement, TargetAspectRatio, ToneMode,
 } from '../types';
 import {
   approveAvatar,
@@ -72,6 +72,14 @@ const PACING_OPTIONS: { value: DialoguePacking; label: string }[] = [
   { value: 'Slow', label: 'Slow — fewer words, room to breathe' },
   { value: 'Normal', label: 'Normal — balanced' },
   { value: 'Fast', label: 'Fast — packed, high energy' },
+];
+
+const TONE_OPTIONS: { value: ToneMode; label: string }[] = [
+  { value: 'auto', label: 'Auto — match gameplay mood (recommended)' },
+  { value: 'empathetic', label: 'Empathetic / Dramatic — worried & compassionate' },
+  { value: 'urgent', label: 'Urgent / High-stakes — tense & focused' },
+  { value: 'cozy', label: 'Cozy / Relaxed — warm & conversational' },
+  { value: 'energetic', label: 'High-energy — upbeat & hype' },
 ];
 
 /**
@@ -336,6 +344,7 @@ const Autopilot: React.FC = () => {
   }, []);
   const [gamingDevice, setGamingDevice] = useState<GamingDevice>('PC');
   const [dialoguePacing, setDialoguePacing] = useState<DialoguePacking>('Normal');
+  const [toneMode, setToneMode] = useState<ToneMode>('auto');
   const [targetRatio, setTargetRatio] = useState<TargetAspectRatio>('16:9');
   const [layoutType, setLayoutType] = useState<LayoutType>('classic-pip');
   const [pipPlacement, setPipPlacement] = useState<PipPlacement>('bottom-left');
@@ -485,7 +494,8 @@ const Autopilot: React.FC = () => {
     ? `R${gi + 1} · ${(idx % perRecording) + 1}`
     : `Video ${idx + 1}`);
   const totalVideos = variantCount * recordingCount;
-  const estimatedClips = totalVideos * 4;
+  const estClipsPerVideo = (config?.maxClipSeconds ?? 10) >= 10 ? 2 : 4;
+  const estimatedClips = totalVideos * estClipsPerVideo;
   const overBatch = !!config && totalVideos > config.maxBatch;
 
   // A streamer has to come from somewhere: either a description to generate from,
@@ -543,6 +553,7 @@ const Autopilot: React.FC = () => {
         callToAction: brief.callToAction.trim(),
         gamingDevice,
         dialoguePacing,
+        toneMode,
         extraInstructions: brief.extraInstructions.trim(),
         targetRatio,
         layoutType,
@@ -568,7 +579,7 @@ const Autopilot: React.FC = () => {
       setBusy(null);
     }
   }, [
-    needsGameplay, recordings, refFile, ownFile, brief, gamingDevice, dialoguePacing,
+    needsGameplay, recordings, refFile, ownFile, brief, gamingDevice, dialoguePacing, toneMode,
     targetRatio, layoutType,
     pipPlacement, stackedPlacement, subtitles, removeBackground, cutoutAvailable,
     searchGrounding, groundingAvailable,
@@ -692,7 +703,10 @@ const Autopilot: React.FC = () => {
                          hint="Decides how the streamer is shown holding the game." />
             <SelectField<DialoguePacking> id="ap-pacing" label="Dialogue pacing" value={dialoguePacing}
                          options={PACING_OPTIONS} onChange={setDialoguePacing} disabled={!!busy}
-                         hint="Sets the word count per shot so lines fit the clip length." />
+                         hint="Sets the word and syllable budget per shot so speech finishes cleanly." />
+            <SelectField<ToneMode> id="ap-tone" label="Emotional tone" value={toneMode}
+                         options={TONE_OPTIONS} onChange={setToneMode} disabled={!!busy}
+                         hint="Auto matches expression and voice to each scene (e.g. serious on dramatic/sad footage)." />
             <div className="md:col-span-2">
               <Field name="extraInstructions" label="Extra direction (optional)" multiline
                      value={brief.extraInstructions} onCommit={commitField} disabled={!!busy}

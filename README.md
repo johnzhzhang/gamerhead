@@ -36,9 +36,9 @@ Every AI call runs server-side through Vertex AI with Application Default Creden
 
 | Capability | Detail |
 |---|---|
-| **Script generation** | `gemini-3.8-flash` reads your gameplay video plus the project details and returns a timed shot list (start/end, duration, streamer action, dialogue) as structured JSON. Optional Google Search grounding pulls in real facts about the game. |
-| **Avatar generation** | `gemini-3.1-flash-image` renders the streamer at the exact aspect ratio the layout needs. You can supply a reference image to lock the character's look and only describe the pose. Every generated avatar is persisted to `gs://<bucket>/avatars/` and listed in the Avatar Lab so it can be reused without paying for a new generation. |
-| **Clip generation** | `gemini-omni-1.1-flash-preview` animates the avatar per shot, with speech. The model is not user-selectable: the server transparently falls back to `gemini-omni-flash-preview` (on quota) and to Veo 3.1 (on quota exhaustion or a content-safety block). Generate one take or two in parallel and pick the better one. Clips can chain from the previous clip's last frame for continuity. |
+| **Script generation** | `gemini-4-hydrogen` (GA; switchable to `gemini-4-argon` via `SCRIPT_MODEL`) reads your gameplay video plus the project details and returns a timed shot list (start/end, duration, `sceneMood`, `vocalTone`, `facialExpression`, streamer action, dialogue) as structured JSON. Autopilot enforces deterministic shot planning (1 continuous shot for ≤15 s; balanced ≤15 s shots for 30 s / 60 s+ videos) and an automatic word/syllable budget gate before rendering clips. Optional Google Search grounding pulls in real facts about the game. |
+| **Avatar generation** | `gemini-nano-banana-3` (GA Dec 8, 2026; overridable via `AVATAR_MODEL`) renders the streamer at the exact aspect ratio the layout needs (~2.5× faster than 2.1 at the same 1K price), prioritizing the user's requested scene/props with an emotionally neutral default expression and strict phone-back-only / anti-UI framing. You can supply a reference image to lock the character's look. Every generated avatar is persisted to `gs://<bucket>/avatars/` and listed in the Avatar Lab so it can be reused without paying for a new generation. |
+| **Clip generation** | `gemini-omni-1.2-flash` (GA, Standard PayGo, 3–15 s single-shot video with synchronized audio) animates the avatar per shot. The model is not user-selectable: the server retries RAI `content_blocked` with softened framing and keeps `veo-3.1-fast-generate-001` as a last-resort safety net for ≤8 s clips. Generate one take or two in parallel in the Studio, or run full batches in Autopilot. |
 | **Composition** | FFmpeg concatenates the clips server-side; the browser then composites the streamer over your gameplay as picture-in-picture, stacked, or streamer-only, with an audio mix slider. |
 | **Background removal** | Optional, picture-in-picture only. The streamer is generated on a green screen and keyed out, so the person sits directly on your gameplay with no webcam frame. |
 | **Burned-in subtitles** | Optional. Built from the script dialogue and burned by FFmpeg onto the full frame. Type is sized to the width, each shot's line is split into consecutive captions of one line (two at most), and captions stay at the bottom without covering the streamer — in the band beside a bottom picture-in-picture box (type shrinks there on portrait so lines stay single), above a full-width stacked slot. Same layout in the wizard and Autopilot (`lib/subtitles.js`). |
@@ -145,18 +145,20 @@ gcloud beta iap web add-iam-policy-binding \
 | `AUTHORIZED_USERS` | no | GIS mode email allowlist. Empty means anyone who clears the consent screen gets in. |
 | `AUTHORIZED_DOMAIN` | no | GIS mode single-domain restriction, e.g. `example.com`. |
 | `BASIC_AUTH_USERS` | conditional | `user:pass,user2:pass2`. Setting it switches the app into Basic-Auth mode. |
-| `SCRIPT_MODEL` | no | Overrides the script / shot-list model. Defaults to `gemini-3.8-flash` (GA; replaces 3.7 Flash, which retires 2027-01-28). Runs at its default thinking level: `LOW` was 6× faster but kept only 42% of shots within their word counts, and over-long lines are cut off mid-sentence. Must support system instructions, structured output, Google Search grounding and video input on the `global` endpoint. |
-| `VIDEO_MODEL` | no | Primary clip-generation model. Defaults to `gemini-omni-1.1-flash-preview`. Any id starting with `veo-` routes to the Veo API instead of the Interactions API. |
-| `VIDEO_MODEL_FALLBACK` | no | Omni model used when the primary is out of quota. Defaults to `gemini-omni-flash-preview` (720p only). |
-| `VIDEO_MODEL_LAST_RESORT` | no | Model used when every Omni candidate is unavailable or the output is safety-blocked. Defaults to `veo-3.1-fast-generate-001`; set to empty to disable the net. |
-| `VIDEO_BLOCK_RETRIES` | no | How many times to retry Omni on a `content_blocked` result before falling through to Veo. Defaults to `1`. |
+| `SCRIPT_MODEL` | no | Overrides the script / shot-list model. Defaults to `gemini-4-hydrogen` (GA; switchable to `gemini-4-argon` for 12-month GA stability). Uses `thinkingConfig.thinkingLevel: 'MEDIUM'` for scripts and `'LOW'` for dialogue tightening. Must support system instructions, structured output, Google Search grounding and video input on the `global` endpoint. |
+| `AVATAR_MODEL` | no | Overrides the avatar image model. Defaults to `gemini-nano-banana-3` (GA, `thinkingLevel: MEDIUM`). Also accepts `gemini-nano-banana-2.1` / `gemini-3.1-flash-image` / `gemini-3-pro-image`. |
+| `VIDEO_MODEL` | no | Primary clip-generation model. Defaults to `gemini-omni-1.2-flash` (GA, 3–15 s). Any id starting with `veo-` routes to the Veo API instead of the Interactions API. |
+| `VIDEO_MODEL_FALLBACK` | no | Optional secondary Omni model used when the primary returns a quota 429. Empty by default. |
+| `VIDEO_MODEL_LAST_RESORT` | no | Safety-net model used for ≤8 s clips when Omni is unavailable or repeatedly `content_blocked`. Defaults to `veo-3.1-fast-generate-001`; set to empty to disable the net. |
+| `VIDEO_BLOCK_RETRIES` | no | How many times to retry Omni on a `content_blocked` result (softening framing on retry) before falling through to Veo (≤8 s only). Defaults to `2`. |
 | `VIDEO_RESOLUTION` | no | Gemini Omni output resolution: `360p` / `720p` / `1080p` / `4k`. Defaults to `720p`. |
 | `AUTOPILOT_ENABLED` | no | Set to `1` to expose Autopilot. Unset means every `/api/autopilot/*` route returns 404 and the tab is hidden. |
 | `AUTOPILOT_MAX_BATCH` | no | Videos per batch. Defaults to `10`. |
-| `AUTOPILOT_CONCURRENCY` | no | Clips generated in parallel, per instance. Defaults to `8`; bounded by the Omni quota of 50 requests a minute per project and base model. See [Measured batch times](#measured-batch-times). |
+| `AUTOPILOT_CONCURRENCY` | no | Clips generated in parallel, per instance. Defaults to `8`. See [Measured batch times](#measured-batch-times). |
 | `AUTOPILOT_COMPOSE_CONCURRENCY` | no | Parallel ffmpeg composites. Defaults to `2`; bounded by container CPU. |
 | `AUTOPILOT_MAX_CLIPS_PER_JOB` | no | Cost breaker: refuses a job that would need more clips than this. Defaults to `60`. |
-| `AUTOPILOT_VEO_CLIP_BUDGET` | no | How many clips of one batch may fall through to pay-as-you-go Veo. Defaults to 25% of the batch, minimum 4. |
+| `AUTOPILOT_MAX_CLIP_SECONDS` | no | Maximum duration of one planned Autopilot shot (4–15 s, capped by `VIDEO_MODEL`). Defaults to `10` on Omni 1.2 (empirical sweet spot for verbatim zero-repeat speech: 15 s → `[8, 7]`, 30 s → `[10, 10, 10]`, 60 s → `6×10 s`). |
+| `AUTOPILOT_VEO_CLIP_BUDGET` | no | How many clips of one batch may fall through to pay-as-you-go Veo (for ≤8 s clips). Defaults to 25% of the batch, minimum 4. |
 | `AUTOPILOT_UPLOAD_MAX_BYTES` | no | Gameplay upload ceiling. Defaults to 250 MB. |
 | `GREENSCREEN_RETRIES` | no | Re-rolls allowed when an avatar comes back without a usable green screen (background removal only). Defaults to `2`. |
 | `CUTOUT_EDGE_CHOKE` | no | Pixels of alpha erosion applied to remove the dark contour the model draws around the subject. Defaults to `3`; `0` disables it. |
@@ -427,26 +429,23 @@ the feature — run mode 2 first. Mode 3 only changes configuration.
 
 ## Video generation models
 
-Clips are generated with **`gemini-omni-1.1-flash-preview`**
-([docs](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/omni-1-1-flash)),
-falling back to `gemini-omni-flash-preview`
-([docs](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/omni-flash-preview))
-when the primary is out of quota and to Veo 3.1 as a last resort — see
-[Model chain](#model-chain). The choice is made server-side; users do not pick a
-model. Both Omni models are served by the Interactions API, which is not a drop-in
-swap for Veo:
+Clips are generated with **`gemini-omni-1.2-flash`** (GA, Standard PayGo, 3–15 s
+single-shot video with synchronized audio), with Veo 3.1 Fast kept as a last-resort
+safety net for ≤8 s clips — see [Model chain](#model-chain). The choice is made
+server-side; users do not pick a model. Gemini Omni is served by the Interactions
+API, which is not a drop-in swap for Veo:
 
-| | **Omni 1.1** (primary) / **Omni Flash** (fallback) | **Veo 3.1** (last resort) |
+| | **Gemini Omni 1.2 Flash** (primary, GA) | **Veo 3.1 Fast** (last resort, ≤8 s only) |
 |---|---|---|
 | API | Interactions API: `POST .../locations/global/interactions` | `predictLongRunning` + `fetchPredictOperation` |
 | Region | `global` only — there is no regional host | `us-central1` only |
 | Start frame | Cloud Storage `uri` (the app stages it under `frames/`) | inline base64 |
-| Duration | string `"3s"`–`"10s"` | integer 4 / 6 / 8 |
-| Resolution | `720p` (Omni Flash) · `360p`–`4k` (Omni 1.1) | `720p` / `1080p` |
+| Duration | string `"3s"`–`"15s"` | integer 4 / 6 / 8 |
+| Resolution | `360p` / `720p` (default) / `1080p` / `4k` | `720p` / `1080p` |
 | System instructions | **not supported** | supported |
 | Output location | `steps[]` → `model_output` step → `video` content item | `response.videos[]` |
 | Handle returned to the client | interaction id | long-running-operation name |
-| Consumption | Preview, fixed quota. Omni Flash has quota by default; **Omni 1.1 must be granted quota per project** | pay-as-you-go |
+| Consumption | GA Standard PayGo & Provisioned Throughput | pay-as-you-go |
 
 `/api/gemini/video-operation` tells the two apart by whether the handle contains
 `/operations/`, so both paths coexist behind one opaque handle.
@@ -457,12 +456,12 @@ The model is **not a user-facing choice** — the Studio shows which one is in u
 and nothing more. Every fallback happens server-side, so the whole chain is
 invisible to the user. The server walks it per request:
 
-1. `VIDEO_MODEL` (default `gemini-omni-1.1-flash-preview`) — primary
-2. `VIDEO_MODEL_FALLBACK` (default `gemini-omni-flash-preview`) — used when the
-   primary returns a persistent quota 429. 720p only
-3. `VIDEO_MODEL_LAST_RESORT` (default `veo-3.1-fast-generate-001`) — used when
-   every Omni candidate is out of quota. Veo is pay-as-you-go so it is always
-   available. Set the variable to an empty string to disable the net.
+1. `VIDEO_MODEL` (default `gemini-omni-1.2-flash`) — primary GA model (3–15 s)
+2. `VIDEO_MODEL_FALLBACK` (default empty) — optional secondary Omni model if configured
+3. `VIDEO_MODEL_LAST_RESORT` (default `veo-3.1-fast-generate-001`) — used for ≤8 s
+   clips when Omni is out of quota or repeatedly `content_blocked`. Clips longer
+   than 8 s stay on Omni 1.2 (retrying with softened framing) so Veo is never
+   called with an unsupported duration. Set the variable to empty to disable.
 
 The response reports which model actually ran (`model`) and whether the Veo net
 fired (`fallback: true`); the client does not need to care, because the polling

@@ -131,7 +131,7 @@ export const generateStreamerScript = async (
 };
 
 // ---------------------------------------------------------------------------
-// AVATAR IMAGE GENERATION (Nano2 / gemini image model)
+// AVATAR IMAGE GENERATION (Nano Banana 3 / Gemini image model)
 // ---------------------------------------------------------------------------
 /** A generated avatar: the data URL for immediate use plus its durable gs:// URI. */
 export interface AvatarResult {

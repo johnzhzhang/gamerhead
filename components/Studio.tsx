@@ -96,10 +96,10 @@ const Studio: React.FC<StudioProps> = ({
   // Audio Mix State
   const [audioVolumes, setAudioVolumes] = useState({ streamer: 1.2, gameplay: 0.3 });
 
-  // Veo Model Selection
-  // Not user-selectable: the server walks the model chain (Omni 1.1 → Omni Flash
-  // → Veo) and falls back on quota failure, so there is nothing to pick here.
-  const veoModel: VideoModel = 'gemini-omni-1.1-flash-preview';
+  // Video Model Selection
+  // Not user-selectable: defaults to Gemini Omni 1.2 Flash (GA PayGo) with
+  // automatic server-side Veo 3.1 safety net on <= 8s RAI blocks.
+  const veoModel: VideoModel = 'gemini-omni-1.2-flash';
 
   // Generation Mode Selection (Single vs 2 Options)
   const [genMode, setGenMode] = useState<'single' | 'options'>('single');
@@ -674,17 +674,16 @@ const Studio: React.FC<StudioProps> = ({
                 {/* Left: Model & Mode Selectors */}
                 <div className="pointer-events-auto flex flex-col md:flex-row gap-3">
                     <div className="bg-[#2D2D2D] p-1.5 rounded-xl border border-gray-700 shadow-float backdrop-blur-md">
-                         {/* The model is no longer a user choice. Every fallback
-                             (Gemini Omni Flash, then Veo) is applied server-side
-                             on quota failure, so this is purely informational. */}
+                         {/* The model is no longer a user choice. Gemini Omni 1.2 Flash (GA)
+                             is used by default with server-side safety fallback. */}
                          <div className="flex items-center gap-1.5 px-2 py-1">
-                            <span className="px-2 py-1 rounded-lg text-xs font-bold bg-google-yellow text-gray-900 flex items-center gap-1">
-                                Gemini Omni 1.1
-                                <span className="text-[8px] font-bold opacity-70">PREVIEW</span>
+                            <span className="px-2 py-1 rounded-lg text-xs font-bold bg-google-green text-gray-900 flex items-center gap-1">
+                                Gemini Omni 1.2
+                                <span className="text-[8px] font-bold opacity-80">GA</span>
                             </span>
                          </div>
                          <div className="mt-1 text-[9px] text-gray-400 max-w-[240px] leading-tight px-1">
-                            Video model. Falls back automatically if capacity is unavailable.
+                            GA video model (3–15s). Automatic server-side safety fallback.
                          </div>
                     </div>
 

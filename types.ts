@@ -5,16 +5,17 @@ export type PipPlacement = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-ri
 export type StackedPlacement = 'top' | 'bottom' | 'left' | 'right';
 export type GamingDevice = 'Mobile (Vertical)' | 'Mobile (Horizontal)' | 'PC' | 'Console' | 'Hands-free (No device)';
 export type DialoguePacking = 'Slow' | 'Normal' | 'Fast';
+export type ToneMode = 'auto' | 'empathetic' | 'urgent' | 'cozy' | 'energetic';
 
 /**
  * Models that can animate the avatar into a clip.
  *
- * `gemini-omni-1.1-flash-preview` is the default. It is served by the
- * Interactions API rather than Veo's long-running prediction API, is available
- * in the `global` region only, and is Preview with fixed quota — hence the Veo
- * options remain selectable as a fallback.
+ * `gemini-omni-1.2-flash` (GA, Standard PayGo, 3–15s) is the default on the
+ * `global` Interactions API. Veo 3.1 Fast remains available as a server-side
+ * safety net for <= 8s clips.
  */
 export type VideoModel =
+  | 'gemini-omni-1.2-flash'
   | 'gemini-omni-flash-preview'
   | 'gemini-omni-1.1-flash-preview'
   | 'veo-3.1-generate-001'
@@ -66,7 +67,7 @@ export interface AvatarConfig {
   referenceImage?: string; // Base64 string — never persisted
   /** gs:// URI of the reference image, so it survives a project restore. */
   referenceImageGcsUri?: string;
-  model: 'gemini-3.1-flash-image';
+  model: 'gemini-nano-banana-3' | 'gemini-nano-banana-2.1' | 'gemini-3.1-flash-image' | 'gemini-3-pro-image';
   gamingDevice?: string;
 }
 

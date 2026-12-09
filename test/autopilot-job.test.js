@@ -981,3 +981,52 @@ test('skipped kinds never hide the approval gate or the final step', () => {
     job = applyCompose(job, 0, `gs://${BUCKET}/f.mp4`);
     assert.strictEqual(nextAction(job, { skipTypes: all }).type, ACTION.FINALISE);
 });
+
+// ── toneMode, veoBudgetOverride, and per-recording projection ────────────────
+
+test('toneMode defaults to auto, falls back cleanly on unknown values, and is surfaced in summary', () => {
+    const dflt = validateJobSpec(goodSpec(), LIMITS);
+    assert.strictEqual(dflt.ok, true);
+    assert.strictEqual(dflt.spec.toneMode, 'auto');
+
+    const emp = validateJobSpec(goodSpec({ toneMode: 'empathetic' }), LIMITS);
+    assert.strictEqual(emp.ok, true);
+    assert.strictEqual(emp.spec.toneMode, 'empathetic');
+
+    const unknown = validateJobSpec(goodSpec({ toneMode: 'chaotic' }), LIMITS);
+    assert.strictEqual(unknown.ok, true);
+    assert.strictEqual(unknown.spec.toneMode, 'auto');
+
+    const job = createJob({ id: 'j-tone', ownerEmail: 'a@b.c', spec: emp.spec });
+    assert.strictEqual(summarise(job).toneMode, 'empathetic');
+});
+
+test('veoBudgetOverride is honoured at createJob and preserved across applyScript', () => {
+    const spec = validateJobSpec(goodSpec({ variantCount: 4 }), LIMITS).spec;
+    let job = createJob({ id: 'j-vb', ownerEmail: 'a@b.c', spec, veoBudgetOverride: 2 });
+    assert.strictEqual(job.veoBudget, 2);
+    job = setAvatarCandidates(job, [{ gcsUri: `gs://${BUCKET}/a.png` }]);
+    job = approveAvatar(job, [0]).job;
+    const res = applyScript(job, 0, segments(4), { maxClipsPerJob: 60, veoBudgetOverride: 2 });
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(res.job.veoBudget, 2, 'override must not be overwritten by 25% formula');
+});
+
+test('multi-recording clip projection averages per recording instead of using only variant 0', () => {
+    // 2 recordings × 2 variants: recording 0 is a 60s video (4 shots), recording 1 is a 15s video (1 shot).
+    // Actual total = 4*2 + 1*2 = 10 clips. With maxClipsPerJob = 12, once both recordings
+    // have a scripted variant, projection must be 10 (allowed), not 4*4=16 (rejected).
+    const spec = validateJobSpec(multiSpec({
+        variantCount: 2,
+        gameplays: [gp(1), gp(2)],
+    }), LIMITS).spec;
+    let job = createJob({ id: 'j-proj', ownerEmail: 'a@b.c', spec });
+    job = setAvatarCandidates(job, [{ gcsUri: `gs://${BUCKET}/a.png` }]);
+    job = approveAvatar(job, [0]).job;
+
+    // Script recording 1 (short 1-shot video) first, then recording 0 (4-shot video).
+    const r1 = applyScript(job, 2, segments(1), { maxClipsPerJob: 12 });
+    assert.strictEqual(r1.ok, true);
+    const r2 = applyScript(r1.job, 0, segments(4), { maxClipsPerJob: 12 });
+    assert.strictEqual(r2.ok, true, '4*2 + 1*2 = 10 <= 12 should succeed');
+});

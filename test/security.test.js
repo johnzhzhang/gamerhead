@@ -67,12 +67,20 @@ test('extractVeoVideoPayload handles all Veo URI and inline-byte response shapes
 
 // ── heterogeneous clip concatenation detection ───────────────────────────────
 
-test('areClipsConcatCompatible allows matching streams and detects Omni+Veo heterogeneity', () => {
+test('areClipsConcatCompatible allows matching streams and detects Omni+Veo/sliced heterogeneity', () => {
     const omni = {
-        videoCodec: 'h264', width: 720, height: 1280, fps: 24, pixFmt: 'yuv420p',
-        hasAudio: true, audioCodec: 'aac', sampleRate: 48000, channels: 2,
+        videoCodec: 'h264', videoProfile: 'High', videoLevel: 31,
+        videoTimeBase: '1/90000', videoEncoder: '',
+        width: 720, height: 1280, fps: 24, pixFmt: 'yuv420p',
+        hasAudio: true, audioCodec: 'aac', audioTimeBase: '1/48000', sampleRate: 48000, channels: 2,
     };
     assert.strictEqual(areClipsConcatCompatible([omni, { ...omni }]).compatible, true);
+
+    const diffTimeBase = { ...omni, videoTimeBase: '1/12288' };
+    assert.strictEqual(areClipsConcatCompatible([omni, diffTimeBase]).compatible, false);
+
+    const diffEncoder = { ...omni, videoEncoder: 'Lavc59.37.100 libx264' };
+    assert.strictEqual(areClipsConcatCompatible([omni, diffEncoder]).compatible, false);
 
     const diffRes = { ...omni, width: 1080, height: 1920 };
     assert.strictEqual(areClipsConcatCompatible([omni, diffRes]).compatible, false);
@@ -80,7 +88,7 @@ test('areClipsConcatCompatible allows matching streams and detects Omni+Veo hete
     const diffFps = { ...omni, fps: 30 };
     assert.strictEqual(areClipsConcatCompatible([omni, diffFps]).compatible, false);
 
-    const noAudio = { ...omni, hasAudio: false, audioCodec: '', sampleRate: 0, channels: 0 };
+    const noAudio = { ...omni, hasAudio: false, audioCodec: '', audioTimeBase: '', sampleRate: 0, channels: 0 };
     assert.strictEqual(areClipsConcatCompatible([omni, noAudio]).compatible, false);
 
     const diffSampleRate = { ...omni, sampleRate: 44100 };

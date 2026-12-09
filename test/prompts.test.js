@@ -239,3 +239,25 @@ test('buildClipVideoPrompt softens framing on RAI retry without dropping anti-UI
     assert.match(retryPrompt, /Clean real-world footage only/);
     assert.doesNotMatch(retryPrompt, /do not smile, grin, laugh/i);
 });
+
+test('buildClipVideoPrompt injects targeted QC refinement lines on QC retry', () => {
+    const qcRetryPrompt = buildClipVideoPrompt({
+        segment: {
+            duration: 9,
+            sceneMood: 'dramatic_sad',
+            vocalTone: 'concerned and urgent',
+            facialExpression: 'furrowed brows',
+            prompt: 'Looks seriously into the lens.',
+            dialogue: 'She needs shelter before the storm hits.',
+        },
+        gamingDevice: 'Mobile (Vertical)',
+        toneMode: 'auto',
+        qcFeedback: [
+            'Keep any smartphone angled strictly toward the speaker so only the plain back case is visible.',
+            'Maintain a genuinely serious, concerned facial expression throughout.',
+        ],
+    });
+    assert.match(qcRetryPrompt, /Quality refinements for this take:/);
+    assert.match(qcRetryPrompt, /plain back case is visible/);
+    assert.match(qcRetryPrompt, /genuinely serious, concerned/);
+});

@@ -31,6 +31,7 @@ import {
 import {
     TONE_MODES,
     SCENE_MOODS,
+    isSeriousMood,
     resolveEffectiveDevice,
     buildAvatarPrompt,
     sanitizeActionPrompt,
@@ -38,6 +39,17 @@ import {
     buildTightenDialoguePrompt,
     buildClipVideoPrompt,
 } from './lib/prompts.js';
+import {
+    parseFfmpegDuration,
+    parseFfmpegAudioOutput,
+    evaluateAudioQc,
+    buildClipQcPrompt,
+    combineQcResults,
+    buildQcRetryGuidance,
+    buildQcShortenDialoguePrompt,
+    selectBestClipCandidate,
+    compactClipQcRecord,
+} from './lib/qc.js';
 import {
     JOB_STATUS,
     VARIANT_STAGE,
@@ -888,6 +900,20 @@ const AUTOPILOT_MAX_CLIP_SECONDS = Math.min(
     maxDurationForVideoModel(VIDEO_MODEL_DEFAULT),
     Math.max(4, Number(process.env.AUTOPILOT_MAX_CLIP_SECONDS) || DEFAULT_AUTOPILOT_MAX_CLIP)
 );
+
+// Automated clip-level QC gate (v1.7): FFmpeg audio tail/stall inspection +
+// Gemini 4 Hydrogen (LOW thinking) multimodal audit with targeted single-clip
+// retry. Enabled by default; set AUTOPILOT_QC_ENABLED=0 to disable.
+const AUTOPILOT_QC_ENABLED = !/^(0|false|no|off)$/i.test(
+    String(process.env.AUTOPILOT_QC_ENABLED ?? '1').trim()
+);
+const rawQcRetries = process.env.AUTOPILOT_QC_MAX_RETRIES ?? process.env.AUTOPILOT_QC_RETRIES;
+const parsedQcRetries = rawQcRetries !== undefined && String(rawQcRetries).trim() !== ''
+    ? Number(rawQcRetries)
+    : 1;
+const AUTOPILOT_QC_MAX_RETRIES = Number.isFinite(parsedQcRetries)
+    ? Math.min(2, Math.max(0, Math.floor(parsedQcRetries)))
+    : 1;
 
 const isRaiBlockError = (code, message) => (
     code === 'content_blocked'
@@ -2942,27 +2968,176 @@ const awaitVideoHandle = async ({ operationName, api }, { timeoutMs = 10 * 60 * 
 };
 
 /**
- * Produce one clip for a variant.
+ * Deterministic FFmpeg audio QC on one rendered clip (<100ms, $0).
  *
- * Uses structured anti-hallucination & mood-matched prompts via
- * `buildClipVideoPrompt`. Supports 3–15s clips on Gemini Omni 1.2 Flash, retries
- * with softened framing on RAI blocks, and falls through to Veo 3.1 only for
- * <= 8s clips while the batch's Veo budget lasts.
+ * Uses `-vn` (audio-only decode) so CPU overhead is negligible even under full
+ * Autopilot concurrency. Fail-open: returns null if the clip cannot be probed.
  */
-const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
-    const variant = job.variants.find((v) => v.idx === variantIdx);
-    const segment = variant.scriptSegments[clipIdx];
-    const avatarUri = avatarUriForVariant(job, variantIdx);
-    if (!avatarUri) throw new Error('No approved avatar for this variant');
+const inspectClipAudio = async (gcsUri, { hasDialogue = true } = {}) => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'gh-qc-'));
+    try {
+        const clipPath = path.join(tmpDir, 'clip.mp4');
+        await downloadGcsToFile(gcsUri, clipPath);
+        const { stderr: fullStderr } = await execFileAsync('ffmpeg', [
+            '-hide_banner', '-i', clipPath, '-vn',
+            '-af', 'volumedetect,silencedetect=noise=-35dB:d=0.2',
+            '-f', 'null', '-',
+        ], { maxBuffer: 4 * 1024 * 1024 });
 
-    const ratio = job.spec.layoutType === 'stacked'
-        ? (job.spec.targetRatio === '9:16' ? '16:9' : '9:16')
-        : job.spec.targetRatio;
+        const durationSecs = parseFfmpegDuration(fullStderr);
+        let tailStderr = '';
+        if (durationSecs > 0.5) {
+            const tailWindow = Math.min(0.25, durationSecs * 0.15);
+            const tailStart = Math.max(0, durationSecs - tailWindow).toFixed(3);
+            const tailRes = await execFileAsync('ffmpeg', [
+                '-hide_banner', '-ss', tailStart, '-i', clipPath, '-vn',
+                '-af', 'volumedetect',
+                '-f', 'null', '-',
+            ], { maxBuffer: 2 * 1024 * 1024 });
+            tailStderr = tailRes.stderr || '';
+        }
 
-    const frameUri = avatarUri;   // always seed from the approved streamer image
-    const maxSecs = maxDurationForVideoModel(VIDEO_MODEL_DEFAULT);
-    const secs = Math.min(maxSecs, Math.max(3, Math.round(Number(segment.duration) || 8)));
+        const parsed = parseFfmpegAudioOutput(fullStderr, tailStderr);
+        return evaluateAudioQc(parsed, { hasDialogue });
+    } catch (err) {
+        console.warn('[Autopilot] audio QC probe skipped:', err.message);
+        return null;
+    } finally {
+        await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+};
 
+/**
+ * Lightweight Gemini 4 Hydrogen (LOW thinking) multimodal audit reading the
+ * clip straight from GCS. Fail-open: returns null on transient API error.
+ */
+const inspectClipMultimodal = async ({ gcsUri, segment, job }) => {
+    try {
+        const ai = getVertexAIGlobalClient();
+        const promptText = buildClipQcPrompt({
+            segment,
+            gamingDevice: job.spec.gamingDevice,
+            avatarPrompt: job.spec.avatarPrompt,
+            toneMode: job.spec.toneMode,
+        });
+        const response = await ai.models.generateContent({
+            model: GEMINI_SCRIPT_MODEL,
+            contents: [{
+                role: 'user',
+                parts: [
+                    { fileData: { fileUri: gcsUri, mimeType: 'video/mp4' } },
+                    { text: promptText },
+                ],
+            }],
+            config: {
+                ...scriptThinkingConfig(GEMINI_SCRIPT_MODEL, 'LOW'),
+                systemInstruction: 'You are a precise, fair video ad QA reviewer. Mark a defect true only when clearly visible or audible in the clip. Return JSON only.',
+                responseMimeType: 'application/json',
+                responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                        pass: { type: Type.BOOLEAN },
+                        hasPhoneScreenLeak: { type: Type.BOOLEAN },
+                        hasUiArtifact: { type: Type.BOOLEAN },
+                        speechCutoff: { type: Type.BOOLEAN },
+                        speechStallOrRepeat: { type: Type.BOOLEAN },
+                        toneMismatch: { type: Type.BOOLEAN },
+                        heardTranscript: { type: Type.STRING },
+                        summary: { type: Type.STRING },
+                        fixHint: { type: Type.STRING },
+                    },
+                    required: [
+                        'pass',
+                        'hasPhoneScreenLeak',
+                        'hasUiArtifact',
+                        'speechCutoff',
+                        'speechStallOrRepeat',
+                        'toneMismatch',
+                        'heardTranscript',
+                        'summary',
+                        'fixHint',
+                    ],
+                },
+            },
+        });
+        const parsed = JSON.parse(response.text || '{}');
+        return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch (err) {
+        console.warn('[Autopilot] multimodal QC skipped:', err.message);
+        return null;
+    }
+};
+
+/** Run FFmpeg audio QC + Gemini multimodal QC in parallel and combine results. */
+const runClipQc = async ({ gcsUri, segment, job }) => {
+    const hasDialogue = Boolean(String(segment?.dialogue || '').replace(/^\s*\[[^\]]*\]\s*/, '').trim());
+    const [audioQc, modelQc] = await Promise.all([
+        inspectClipAudio(gcsUri, { hasDialogue }),
+        inspectClipMultimodal({ gcsUri, segment, job }),
+    ]);
+    return {
+        ...combineQcResults({ audioQc, modelQc }),
+        audioMetrics: audioQc?.metrics || null,
+    };
+};
+
+/**
+ * When QC catches an end-of-clip speech cutoff, trim ~15% from ONLY that shot's
+ * dialogue before retrying so the retake finishes cleanly with breathing room.
+ */
+const shortenDialogueForQcRetry = async ({ segment, job, isFinalShot }) => {
+    const clean = String(segment?.dialogue || '').replace(/^\s*\[[^\]]*\]\s*/, '').trim();
+    const words = clean ? clean.split(/\s+/).filter(Boolean).length : 0;
+    const cjk = (clean.match(/[\u3400-\u9FFF]/g) || []).length;
+    if (words < 7 && cjk < 10) return null;
+
+    try {
+        const ai = getVertexAIGlobalClient();
+        const resp = await ai.models.generateContent({
+            model: GEMINI_SCRIPT_MODEL,
+            contents: [{
+                role: 'user',
+                parts: [{
+                    text: buildQcShortenDialoguePrompt({
+                        segment,
+                        pacing: job.spec.dialoguePacing || 'Normal',
+                        isFinalShot,
+                    }),
+                }],
+            }],
+            config: {
+                ...scriptThinkingConfig(GEMINI_SCRIPT_MODEL, 'LOW'),
+                systemInstruction: 'Shorten the spoken line by about 15% while preserving meaning, emotion, and any call to action. Return JSON only.',
+                responseMimeType: 'application/json',
+                responseSchema: {
+                    type: Type.OBJECT,
+                    properties: { dialogue: { type: Type.STRING } },
+                    required: ['dialogue'],
+                },
+            },
+        });
+        const out = JSON.parse(resp.text || '{}');
+        const shortened = String(out?.dialogue || '').replace(/^\s*\[[^\]]*\]\s*/, '').trim();
+        if (shortened && shortened.length < clean.length) {
+            return shortened.slice(0, 1000);
+        }
+    } catch (err) {
+        console.warn('[Autopilot] QC dialogue trim skipped:', err.message);
+    }
+    return null;
+};
+
+/** Render a single video take (Omni 1.2 + RAI retry + <=8s Veo rescue). */
+const renderSingleClipTake = async ({
+    job,
+    variantIdx,
+    clipIdx,
+    segment,
+    frameUri,
+    ratio,
+    secs,
+    qcFeedback = [],
+}) => {
     let attempt = 0;
     let lastErr = null;
     // Omni's RAI filter rejects photorealistic people non-deterministically;
@@ -2976,6 +3151,7 @@ const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
             avatarPrompt: job.spec.avatarPrompt,
             toneMode: job.spec.toneMode,
             softened: attempt > 1,
+            qcFeedback,
         });
         try {
             const started = await beginVideoJob({
@@ -2990,7 +3166,7 @@ const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
                 noLastResort: true,
             });
             const { gcsUri } = await awaitVideoHandle(started);
-            return { gcsUri, usedVeo: started.api === 'veo' };
+            return { gcsUri, usedVeo: started.api === 'veo', veoReserved: false };
         } catch (err) {
             lastErr = err;
             const blocked = isRaiBlockError(err.code, err.message);
@@ -3023,6 +3199,7 @@ const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
             avatarPrompt: job.spec.avatarPrompt,
             toneMode: job.spec.toneMode,
             softened: true,
+            qcFeedback,
         });
         const op = await startVeoOperation({
             modelId: VIDEO_MODEL_LAST_RESORT,
@@ -3041,6 +3218,138 @@ const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
             + `(${job.veoBudget} clips) is spent, so no further pay-as-you-go retries were made`);
     }
     throw lastErr || new Error('Clip generation failed');
+};
+
+/**
+ * Produce one clip for a variant, gated by v1.7 automated clip QC.
+ *
+ * When AUTOPILOT_QC_ENABLED is on (default), each rendered clip is inspected by
+ * both FFmpeg audio analysis (<100ms) and Gemini 4 Hydrogen (LOW thinking). On
+ * any detected defect (phone screen leak, fake UI/URL, speech cutoff, stall or
+ * repeat, tone mismatch), ONLY this clip is regenerated up to
+ * AUTOPILOT_QC_MAX_RETRIES times with targeted corrective instructions (and a
+ * ~15% dialogue trim on cutoffs). The best candidate is always kept so QC never
+ * throws away a usable variant.
+ */
+const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
+    const variant = job.variants.find((v) => v.idx === variantIdx);
+    const segment = variant.scriptSegments[clipIdx];
+    const avatarUri = avatarUriForVariant(job, variantIdx);
+    if (!avatarUri) throw new Error('No approved avatar for this variant');
+
+    const ratio = job.spec.layoutType === 'stacked'
+        ? (job.spec.targetRatio === '9:16' ? '16:9' : '9:16')
+        : job.spec.targetRatio;
+
+    const frameUri = avatarUri;   // always seed from the approved streamer image
+    const maxSecs = maxDurationForVideoModel(VIDEO_MODEL_DEFAULT);
+    const secs = Math.min(maxSecs, Math.max(3, Math.round(Number(segment.duration) || 8)));
+    const isFinalShot = clipIdx === variant.scriptSegments.length - 1;
+
+    const maxQcRetries = AUTOPILOT_QC_ENABLED ? AUTOPILOT_QC_MAX_RETRIES : 0;
+    const candidates = [];
+    let workingSegment = segment;
+    let qcFeedback = [];
+    let initialFailedIssues = [];
+    let anyUsedVeo = false;
+    let anyVeoReserved = false;
+
+    for (let qcAttempt = 0; qcAttempt <= maxQcRetries; qcAttempt += 1) {
+        let take;
+        try {
+            take = await renderSingleClipTake({
+                job,
+                variantIdx,
+                clipIdx,
+                segment: workingSegment,
+                frameUri,
+                ratio,
+                secs,
+                qcFeedback,
+            });
+        } catch (err) {
+            // If a retry take fails (e.g., transient RAI block or quota), fall
+            // back to the best candidate we already rendered rather than failing
+            // the whole variant.
+            if (candidates.length > 0) {
+                console.warn(
+                    `[Autopilot] ${job.id} v${variantIdx} clip ${clipIdx} QC retry `
+                    + `${qcAttempt}/${maxQcRetries} failed (${err.message}); keeping best prior take`
+                );
+                break;
+            }
+            throw err;
+        }
+
+        if (take.usedVeo) anyUsedVeo = true;
+        if (take.veoReserved) anyVeoReserved = true;
+
+        if (!AUTOPILOT_QC_ENABLED) {
+            return {
+                gcsUri: take.gcsUri,
+                usedVeo: anyUsedVeo,
+                veoReserved: anyVeoReserved,
+                qc: null,
+                updatedDialogue: null,
+            };
+        }
+
+        const qc = await runClipQc({ gcsUri: take.gcsUri, segment: workingSegment, job });
+        candidates.push({
+            ...take,
+            qc,
+            dialogue: workingSegment.dialogue,
+        });
+
+        console.log(
+            `[Autopilot] ${job.id} v${variantIdx} clip ${clipIdx} QC `
+            + `(take ${qcAttempt + 1}/${1 + maxQcRetries}): pass=${qc.pass} score=${qc.score} `
+            + `issues=[${qc.issues.join(',')}] ${qc.summary}`
+        );
+
+        if (qc.pass || !qc.checked) break;
+        if (qcAttempt === 0) initialFailedIssues = [...qc.issues];
+        if (qcAttempt >= maxQcRetries) break;
+
+        // Build targeted corrections for the single-clip retry.
+        const serious = isSeriousMood(workingSegment.sceneMood, job.spec.toneMode);
+        qcFeedback = buildQcRetryGuidance({
+            issues: qc.issues,
+            fixHint: qc.fixHint,
+            serious,
+        });
+
+        if (qc.issues.includes('speech_cutoff')) {
+            const trimmed = await shortenDialogueForQcRetry({
+                segment: workingSegment,
+                job,
+                isFinalShot,
+            });
+            if (trimmed) {
+                console.log(
+                    `[Autopilot] ${job.id} v${variantIdx} clip ${clipIdx} QC cutoff trim: `
+                    + `"${workingSegment.dialogue}" → "${trimmed}"`
+                );
+                workingSegment = { ...workingSegment, dialogue: trimmed };
+            }
+        }
+    }
+
+    const winner = selectBestClipCandidate(candidates);
+    const retriesUsed = Math.max(0, candidates.length - 1);
+    const repairedIssues = winner.qc?.pass ? initialFailedIssues : [];
+
+    return {
+        gcsUri: winner.gcsUri,
+        usedVeo: anyUsedVeo,
+        veoReserved: anyVeoReserved,
+        qc: compactClipQcRecord({
+            qc: winner.qc,
+            retries: retriesUsed,
+            repairedIssues,
+        }),
+        updatedDialogue: winner.dialogue !== segment.dialogue ? winner.dialogue : null,
+    };
 };
 
 /**
@@ -3399,9 +3708,18 @@ const tickJob = async (jobId, presetAction = null) => {
             }
 
             if (action.type === ACTION.GENERATE_CLIP) {
-                const { gcsUri, usedVeo, veoReserved } = await produceAutopilotClip(job, idx, action.clipIdx);
+                const { gcsUri, usedVeo, veoReserved, qc, updatedDialogue } = await produceAutopilotClip(
+                    job,
+                    idx,
+                    action.clipIdx
+                );
                 const updated = await finish(
-                    (cur) => applyClip(cur, idx, action.clipIdx, gcsUri, { usedVeo, veoReserved })
+                    (cur) => applyClip(cur, idx, action.clipIdx, gcsUri, {
+                        usedVeo,
+                        veoReserved,
+                        qc,
+                        updatedDialogue,
+                    })
                 );
                 return { action: action.type, job: updated };
             }
@@ -3991,6 +4309,8 @@ apiRouter.get('/autopilot/config', autopilotOnly, (req, res) => {
         imageUploadMaxBytes: IMAGE_UPLOAD_MAX_BYTES,
         allowedImageTypes: ['image/png', 'image/jpeg', 'image/webp'],
         veoSafetyNet: Boolean(VIDEO_MODEL_LAST_RESORT),
+        qcEnabled: AUTOPILOT_QC_ENABLED,
+        qcMaxRetries: AUTOPILOT_QC_MAX_RETRIES,
         toneModes: TONE_MODES,
         models: {
             script: GEMINI_SCRIPT_MODEL,

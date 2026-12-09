@@ -554,7 +554,7 @@ const GameHeads: React.FC<{
                     <h1 className="text-3xl font-black tracking-tight text-white flex items-baseline gap-1.5">
                         <span className="bg-clip-text text-transparent bg-gradient-to-r from-google-blue to-google-green">Gamer</span>
                         <span className="text-white">Heads</span>
-                        <span className="text-[10px] text-gray-500 font-bold ml-1 align-baseline uppercase tracking-wider">v1.6</span>
+                        <span className="text-[10px] text-gray-500 font-bold ml-1 align-baseline uppercase tracking-wider">v1.7</span>
                     </h1>
                     </div>
                     <p className="text-xs sm:text-sm text-gray-400 font-medium mt-1 text-center md:text-left hidden sm:block">

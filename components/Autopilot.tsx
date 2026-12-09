@@ -35,6 +35,7 @@ import {
   type AutopilotConfig,
   type AutopilotJobView,
   type AutopilotGameplaySpec,
+  type AutopilotVariantQc,
 } from '../services/autopilot';
 
 const POLL_MS = 6000;
@@ -119,6 +120,52 @@ const STAGE_LABEL: Record<string, string> = {
   compose: 'Compositing',
   done: 'Ready',
   failed: 'Failed',
+};
+
+const QC_ISSUE_LABEL: Record<string, string> = {
+  empty_audio: 'missing audio',
+  phone_screen_leak: 'phone screen visible',
+  ui_artifact: 'fake UI / text overlay',
+  speech_cutoff: 'speech cut off at end',
+  speech_repeat: 'repeated phrase',
+  speech_stall: 'mid-speech stall',
+  tone_mismatch: 'tone mismatch',
+};
+
+const QcBadge: React.FC<{ qc?: AutopilotVariantQc }> = ({ qc }) => {
+  if (!qc || qc.checked <= 0) return null;
+  if (qc.warned > 0) {
+    const reasons = (qc.issues || []).map((c) => QC_ISSUE_LABEL[c] || c).join(', ');
+    const title = reasons
+      ? `Suggested review (${qc.warned}/${qc.checked} clips): ${reasons}`
+      : `Suggested review (${qc.warned}/${qc.checked} clips)`;
+    return (
+      <span
+        title={title}
+        className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-900/40 text-amber-300 border border-amber-700/60 flex-shrink-0"
+      >
+        ⚠ Review{qc.warned > 1 ? ` (${qc.warned})` : ''}
+      </span>
+    );
+  }
+  if (qc.retried > 0) {
+    return (
+      <span
+        title={`All ${qc.checked} clip${qc.checked === 1 ? '' : 's'} passed QC (${qc.retried} auto-retried)`}
+        className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-900/35 text-emerald-300 border border-emerald-700/60 flex-shrink-0"
+      >
+        QC ✓ ({qc.retried} retried)
+      </span>
+    );
+  }
+  return (
+    <span
+      title={`All ${qc.checked} clip${qc.checked === 1 ? '' : 's'} passed automated audio & visual QC`}
+      className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-900/25 text-emerald-400 border border-emerald-800/50 flex-shrink-0"
+    >
+      QC ✓
+    </span>
+  );
 };
 
 const STATUS_LABEL: Record<string, string> = {
@@ -1068,6 +1115,7 @@ const Autopilot: React.FC = () => {
                 <span className="text-xs text-gray-500 flex-shrink-0 w-20">
                   {v.shots > 0 ? `${v.clipsReady}/${v.shots}` : '—'}
                 </span>
+                <QcBadge qc={v.qc} />
                 <span className="text-xs text-gray-500 truncate flex-1" title={v.error || undefined}>
                   {v.error || ''}
                 </span>
@@ -1075,8 +1123,16 @@ const Autopilot: React.FC = () => {
             ))}
           </ul>
 
-          {job.veo.used > 0 && (
+          {job.qc && job.qc.checked > 0 && (
             <p className="text-[11px] text-gray-500 mt-4">
+              Clip QC: {job.qc.passed}/{job.qc.checked} passed
+              {job.qc.retried > 0 ? ` · ${job.qc.retried} auto-retried` : ''}
+              {job.qc.warned > 0 ? ` · ${job.qc.warned} flagged for review` : ''}.
+            </p>
+          )}
+
+          {job.veo.used > 0 && (
+            <p className="text-[11px] text-gray-500 mt-2">
               {job.veo.used} of {job.veo.budget} Veo fallbacks used.
             </p>
           )}
@@ -1105,19 +1161,25 @@ const Autopilot: React.FC = () => {
                   <h4 className="text-sm text-gray-300 mb-3">{recordingName(gi)}</h4>
                 )}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                  {items.map((o) => (
-                    <div key={o.idx} className="bg-gray-900 rounded-xl border border-gray-700 overflow-hidden">
-                      <video src={o.url} controls preload="metadata" className="w-full bg-black" />
-                      <div className="p-3 flex items-center justify-between gap-3">
-                        <span className="text-xs text-gray-400">{videoName(o.idx, o.gameplayIdx ?? 0)}</span>
-                        <a href={o.downloadUrl || o.url}
-                           download={o.downloadName || `video-${o.idx + 1}.mp4`}
-                           className="text-xs text-google-blue hover:underline">
-                          Download
-                        </a>
+                  {items.map((o) => {
+                    const variantQc = job.variants.find((v) => v.idx === o.idx)?.qc;
+                    return (
+                      <div key={o.idx} className="bg-gray-900 rounded-xl border border-gray-700 overflow-hidden">
+                        <video src={o.url} controls preload="metadata" className="w-full bg-black" />
+                        <div className="p-3 flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="text-xs text-gray-400">{videoName(o.idx, o.gameplayIdx ?? 0)}</span>
+                            <QcBadge qc={variantQc} />
+                          </div>
+                          <a href={o.downloadUrl || o.url}
+                             download={o.downloadName || `video-${o.idx + 1}.mp4`}
+                             className="text-xs text-google-blue hover:underline flex-shrink-0">
+                            Download
+                          </a>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             );

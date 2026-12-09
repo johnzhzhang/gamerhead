@@ -31,6 +31,7 @@ import {
 import {
     TONE_MODES,
     SCENE_MOODS,
+    resolveEffectiveDevice,
     buildAvatarPrompt,
     sanitizeActionPrompt,
     buildAutopilotScriptPrompt,
@@ -2556,6 +2557,7 @@ const generateAvatarImage = async ({
     const attempts = removeBackground ? 1 + GREENSCREEN_RETRIES : 1;
     let bestFallback = null;
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        const effectiveDevice = resolveEffectiveDevice(gamingDevice, prompt);
         const fullPrompt = buildAvatarPrompt({
             userPrompt: prompt,
             gamingDevice,
@@ -2563,6 +2565,13 @@ const generateAvatarImage = async ({
             hasReference: Boolean(referenceBase64),
             retryAttempt: attempt - 1,
         });
+        if (attempt === 1) {
+            console.log(
+                `[Autopilot] avatar gen model=${AVATAR_IMAGE_MODEL} ratio=${aspectRatio || '16:9'} `
+                + `device=${gamingDevice}→${effectiveDevice} cutout=${removeBackground} ref=${Boolean(referenceBase64)} `
+                + `prompt=${JSON.stringify(String(prompt || '').slice(0, 120))}`
+            );
+        }
         const parts = [{ text: fullPrompt }];
         if (referenceBase64) {
             parts.push({ inlineData: { mimeType: 'image/png', data: referenceBase64 } });
@@ -2735,6 +2744,7 @@ const generateAutopilotScript = async (job, variantIdx) => {
     const nonEmpty = raw.filter((seg) => seg && String(seg.dialogue || '').trim());
     if (!nonEmpty.length) throw new Error('Every shot came back without dialogue');
 
+    const effectiveDevice = resolveEffectiveDevice(s.gamingDevice, s.avatarPrompt);
     let segments;
     if (nonEmpty.length === shotPlan.length) {
         segments = nonEmpty.map((seg, i) => ({
@@ -2745,7 +2755,7 @@ const generateAutopilotScript = async (job, variantIdx) => {
             sceneMood: SCENE_MOODS.includes(seg.sceneMood) ? seg.sceneMood : '',
             vocalTone: String(seg.vocalTone || '').trim().slice(0, 200),
             facialExpression: String(seg.facialExpression || '').trim().slice(0, 200),
-            prompt: sanitizeActionPrompt(seg.prompt, s.gamingDevice).slice(0, 1000),
+            prompt: sanitizeActionPrompt(seg.prompt, effectiveDevice).slice(0, 1000),
             dialogue: String(seg.dialogue || '').trim().slice(0, 1000),
         }));
     } else {
@@ -2761,7 +2771,7 @@ const generateAutopilotScript = async (job, variantIdx) => {
                 sceneMood: SCENE_MOODS.includes(seg.sceneMood) ? seg.sceneMood : '',
                 vocalTone: String(seg.vocalTone || '').trim().slice(0, 200),
                 facialExpression: String(seg.facialExpression || '').trim().slice(0, 200),
-                prompt: sanitizeActionPrompt(seg.prompt, s.gamingDevice).slice(0, 1000),
+                prompt: sanitizeActionPrompt(seg.prompt, effectiveDevice).slice(0, 1000),
                 dialogue: String(seg.dialogue || '').trim().slice(0, 1000),
             };
         });
@@ -2925,6 +2935,7 @@ const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
         const prompt = buildClipVideoPrompt({
             segment,
             gamingDevice: job.spec.gamingDevice,
+            avatarPrompt: job.spec.avatarPrompt,
             toneMode: job.spec.toneMode,
             softened: attempt > 1,
         });
@@ -2972,6 +2983,7 @@ const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
         const rescuePrompt = buildClipVideoPrompt({
             segment,
             gamingDevice: job.spec.gamingDevice,
+            avatarPrompt: job.spec.avatarPrompt,
             toneMode: job.spec.toneMode,
             softened: true,
         });

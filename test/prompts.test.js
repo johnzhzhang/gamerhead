@@ -4,6 +4,7 @@ import {
     TONE_MODES,
     SCENE_MOODS,
     SERIOUS_MOODS,
+    resolveEffectiveDevice,
     buildAvatarPrompt,
     sanitizeActionPrompt,
     buildAutopilotScriptPrompt,
@@ -34,6 +35,52 @@ test('buildAvatarPrompt respects explicit user smile request without overriding'
     });
     assert.doesNotMatch(p, /emotionally neutral/i);
     assert.match(p, /Match the expression described by the user/i);
+});
+
+test('buildAvatarPrompt prioritizes outdoor/mobile user prompt even when dropdown defaults to PC', () => {
+    // Regression test: user entered "在广场上手持手机" with default PC dropdown.
+    // Prompt must NOT inject indoor webcam/desk boilerplate or forbid smartphones.
+    assert.strictEqual(resolveEffectiveDevice('PC', '在广场上手持手机'), 'Mobile (Vertical)');
+    assert.strictEqual(resolveEffectiveDevice('PC', '在广场上横屏玩手机'), 'Mobile (Horizontal)');
+    assert.strictEqual(resolveEffectiveDevice('PC', '站在公园草坪上聊天'), 'Scene-driven');
+
+    const p = buildAvatarPrompt({
+        userPrompt: '在广场上手持手机',
+        gamingDevice: 'PC',
+    });
+    assert.ok(p.startsWith('PRIMARY SCENE, SETTING & SUBJECT'), 'user prompt must be at top priority');
+    assert.ok(p.indexOf('在广场上手持手机') < 120, 'user prompt must appear right at the top');
+    assert.doesNotMatch(p, /webcam/i, 'must not force indoor webcam style');
+    assert.doesNotMatch(p, /keyboard and mouse/i, 'must not force desk/keyboard over phone prompt');
+    assert.doesNotMatch(p, /STRICTLY FORBIDDEN[^.]*smartphone/i, 'must not forbid smartphones');
+    assert.match(p, /ONLY the plain back of the phone is visible/i, 'still prevents phone screen leaks');
+    assert.match(p, /waist-up/i, 'medium waist-up framing so plaza and hands/phone are visible');
+
+    const withRef = buildAvatarPrompt({
+        userPrompt: '在广场上手持手机',
+        gamingDevice: 'PC',
+        hasReference: true,
+    });
+    assert.match(withRef, /replace the reference image's original background/i);
+});
+
+test('buildClipVideoPrompt preserves outdoor phone setting from avatarPrompt even if dropdown is PC', () => {
+    const p = buildClipVideoPrompt({
+        segment: {
+            duration: 14,
+            sceneMood: 'cozy_warm',
+            vocalTone: 'warm and conversational',
+            facialExpression: 'relaxed attentive look',
+            prompt: 'Looks naturally at the camera with subtle nods.',
+            dialogue: 'Check out this relaxing merge game right now.',
+        },
+        gamingDevice: 'PC',
+        avatarPrompt: '在广场上手持手机',
+    });
+    assert.match(p, /LIVE-ACTION FOOTAGE ONLY/i);
+    assert.doesNotMatch(p, /WEBCAM FOOTAGE ONLY/i);
+    assert.doesNotMatch(p, /keyboard and mouse/i);
+    assert.match(p, /ONLY the plain back of the phone is visible/i);
 });
 
 test('buildAvatarPrompt adds chroma-key green screen and stronger retry emphasis', () => {
@@ -110,7 +157,7 @@ test('buildAutopilotScriptPrompt encodes exact shot schedule, budgets, and mood 
     assert.match(prompt, /HARD MAX \d+ English words/);
     assert.match(prompt, /dramatic_sad/);
     assert.match(prompt, /NEVER turn, tilt, or hold up the phone screen/i);
-    assert.match(prompt, /NEVER describe the streamer pointing down/i);
+    assert.match(prompt, /NEVER describe pointing down/i);
 });
 
 test('buildTightenDialoguePrompt targets only the violating shots and marks final CTA shot', () => {
@@ -178,7 +225,7 @@ test('buildClipVideoPrompt softens framing on RAI retry without dropping anti-UI
         toneMode: 'auto',
         softened: true,
     });
-    assert.match(retryPrompt, /medium-wide waist-up/i);
+    assert.match(retryPrompt, /relaxed medium waist-up/i);
     assert.match(retryPrompt, /ZERO OVERLAYS OR UI/);
     assert.doesNotMatch(retryPrompt, /ANTI-CHEERFUL CONSTRAINT/);
 });

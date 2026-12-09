@@ -167,28 +167,34 @@ export const constructAvatarPrompt = (config: AvatarConfig): string => {
   hair, clothing, headphones or accessories. Green on the subject will be cut away.`
         : `- Setting: ${config.setting} (Background must be out of focus/depth of field).`;
 
+    const wantsMobile = /\b(phone|smartphone|mobile\s*phone|iphone)\b|手机/i.test(`${config.appearance || ''} ${config.setting || ''}`);
+    const isMobileOrWide = wantsMobile
+        || config.gamingDevice === 'Mobile (Vertical)'
+        || config.gamingDevice === 'Mobile (Horizontal)'
+        || config.gamingDevice === 'Console';
+    const framingInstruction = isMobileOrWide
+        ? '- Framing: Medium waist-up shot so the person, their hands/device, and the full background setting are clearly visible.'
+        : '- Framing: Medium chest-up shot clearly showing the person and their requested setting.';
+
     return `
-Generate ${hasRef ? "an" : "a photorealistic"} image of a live streamer.
+PRIMARY SUBJECT & SETTING (FOLLOW STRICTLY):
+- Appearance: ${config.appearance}
+${backgroundBlock}${deviceInstruction}
 
 ${hasRef ? `
-CRITICAL REFERENCE ADHERENCE:
-1. **CHARACTER**: Strictly follow the facial features, hair, skin tone, and clothing style of the provided reference image. The generated character must look exactly like the reference. However camera angle should follow the 'TECHNICAL SPECS' stated below.
-2. **STYLE**: Adopt the art style (e.g. 3D render, anime, oil painting, photo) of the reference image for the entire composition, including the background.
-3. **OVERRIDES**: Only deviate from the reference image if the "Appearance" or "Setting" descriptions below explicitly request a specific change (e.g. "change hair to blue", "pixel art style").
+REFERENCE IDENTITY:
+1. **CHARACTER**: Preserve the facial features, hair, and skin tone of the provided reference image.
+2. **SCENE & OVERRIDES**: Place this character into the exact Setting, Appearance, and pose described above (replace the reference image's original background whenever Setting specifies a location).
 ` : `
-TECHNICAL SPECS:
-- Render Style: Photo-realistic, ultra details, high res with livestream quality lighting effect.
+PHOTOGRAPHIC STYLE:
+- Photorealistic, crisp focus, natural lighting that authentically matches the exact Setting described above.
 `}
 
 TECHNICAL SPECS (CAMERA):
-- Perspective: Wide-angle, direct frontal, slight overhead, shot. Looking down slightly at the streamer.
-- Framing: Close-up. Head and top of shoulders only.
+- Perspective: Natural direct frontal eye-level or slight-overhead shot.
+${framingInstruction}
 ${gazeInstruction}
 ${expressionInstruction}
-
-SUBJECT:
-- Appearance: ${config.appearance}
-${backgroundBlock}${deviceInstruction}
 
 NEGATIVE PROMPT (DO NOT INCLUDE):
 - Text, overlays, UI, HUDs, URLs, website links, download buttons, ad banners, popup cards, watermarks, microphones covering the face, headphones covering the eyes${negativeExtra}${config.removeBackground ? ', any background scenery, room, furniture, window, gradient background, green clothing, green hair' : ''}.

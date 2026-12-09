@@ -29,12 +29,35 @@ export interface AutopilotConfig {
   imageUploadMaxBytes?: number;
   allowedImageTypes?: string[];
   veoSafetyNet: boolean;
+  qcEnabled?: boolean;
+  qcMaxRetries?: number;
   toneModes?: ToneMode[];
   models?: {
     script: string;
     avatar: string;
     video: string;
   };
+}
+
+export interface AutopilotClipQcItem {
+  idx: number;
+  startTime: string;
+  endTime: string;
+  duration: number;
+  pass: boolean;
+  retries: number;
+  issues: string[];
+  repairedIssues: string[];
+  summary: string;
+}
+
+export interface AutopilotVariantQc {
+  checked: number;
+  passed: number;
+  retried: number;
+  warned: number;
+  issues: string[];
+  clips?: AutopilotClipQcItem[];
 }
 
 export interface AutopilotVariantView {
@@ -46,6 +69,7 @@ export interface AutopilotVariantView {
   clipsReady: number;
   error: string | null;
   hasOutput: boolean;
+  qc?: AutopilotVariantQc;
 }
 
 export interface AutopilotOutput {
@@ -82,6 +106,7 @@ export interface AutopilotJobView {
   doneCount: number;
   failedCount: number;
   clipProgress: { ready: number; total: number };
+  qc?: { checked: number; passed: number; retried: number; warned: number };
   veo: { used: number; budget: number };
   error: string | null;
   avatar: {

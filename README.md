@@ -158,6 +158,8 @@ gcloud beta iap web add-iam-policy-binding \
 | `AUTOPILOT_COMPOSE_CONCURRENCY` | no | Parallel ffmpeg composites. Defaults to `2`; bounded by container CPU. |
 | `AUTOPILOT_MAX_CLIPS_PER_JOB` | no | Cost breaker: refuses a job that would need more clips than this. Defaults to `60`. |
 | `AUTOPILOT_MAX_CLIP_SECONDS` | no | Maximum duration of one planned Autopilot shot (4–15 s, capped by `VIDEO_MODEL`). Defaults to `10` on Omni 1.2 (empirical sweet spot for verbatim zero-repeat speech: 15 s → `[8, 7]`, 30 s → `[10, 10, 10]`, 60 s → `6×10 s`). |
+| `AUTOPILOT_QC_ENABLED` | no | Automated clip-level QC gate (FFmpeg audio tail/stall inspection + Gemini 4 Hydrogen `LOW` thinking multimodal audit with targeted single-clip retry). Defaults to `1` (enabled); set to `0` to disable. |
+| `AUTOPILOT_QC_MAX_RETRIES` | no | Maximum targeted single-clip retries when QC flags a defect (0–2; alias `AUTOPILOT_QC_RETRIES`). Defaults to `1`. If all attempts still have a defect, the cleanest take is kept and flagged `⚠ Review` in the UI. |
 | `AUTOPILOT_VEO_CLIP_BUDGET` | no | How many clips of one batch may fall through to pay-as-you-go Veo (for ≤8 s clips). Defaults to 25% of the batch, minimum 4. |
 | `AUTOPILOT_UPLOAD_MAX_BYTES` | no | Gameplay upload ceiling. Defaults to 250 MB. |
 | `GREENSCREEN_RETRIES` | no | Re-rolls allowed when an avatar comes back without a usable green screen (background removal only). Defaults to `2`. |

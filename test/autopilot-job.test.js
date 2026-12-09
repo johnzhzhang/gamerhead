@@ -1030,3 +1030,73 @@ test('multi-recording clip projection averages per recording instead of using on
     const r2 = applyScript(r1.job, 0, segments(4), { maxClipsPerJob: 12 });
     assert.strictEqual(r2.ok, true, '4*2 + 1*2 = 10 <= 12 should succeed');
 });
+
+// ── clip-level QC metadata & summary (v1.7) ──────────────────────────────────
+
+test('applyClip records per-clip QC metadata, updates trimmed dialogue, and rolls up into summarise', () => {
+    let job = runningJob(1, 2);
+    job = applyClip(job, 0, 0, `gs://${BUCKET}/c0.mp4`, {
+        qc: { checked: true, pass: true, retries: 1, issues: [], repairedIssues: ['speech_cutoff'], summary: 'Passed on retry.' },
+        updatedDialogue: 'Shortened clean line.',
+    });
+    job = applyClip(job, 0, 1, `gs://${BUCKET}/c1.mp4`, {
+        qc: { checked: true, pass: false, retries: 1, issues: ['tone_mismatch'], summary: 'Still slightly upbeat.' },
+    });
+
+    assert.strictEqual(job.variants[0].scriptSegments[0].dialogue, 'Shortened clean line.');
+    assert.strictEqual(job.variants[0].scriptSegments[1].dialogue, 'hello');
+
+    const view = summarise(job);
+    assert.deepStrictEqual(view.variants[0].qc, {
+        checked: 2,
+        passed: 1,
+        retried: 2,
+        warned: 1,
+        issues: ['tone_mismatch'],
+        clips: [
+            {
+                idx: 0,
+                startTime: '0:00',
+                endTime: '0:08',
+                duration: 8,
+                pass: true,
+                retries: 1,
+                issues: [],
+                repairedIssues: ['speech_cutoff'],
+                summary: 'Passed on retry.',
+            },
+            {
+                idx: 1,
+                startTime: '0:00',
+                endTime: '0:08',
+                duration: 8,
+                pass: false,
+                retries: 1,
+                issues: ['tone_mismatch'],
+                repairedIssues: [],
+                summary: 'Still slightly upbeat.',
+            },
+        ],
+    });
+    assert.deepStrictEqual(view.qc, {
+        checked: 2,
+        passed: 1,
+        retried: 2,
+        warned: 1,
+    });
+});
+
+test('summarise stays backward-compatible with legacy Datastore jobs lacking clipQc', () => {
+    const job = runningJob(1, 2);
+    delete job.variants[0].clipQc;
+    const view = summarise(job);
+    assert.deepStrictEqual(view.variants[0].qc, {
+        checked: 0,
+        passed: 0,
+        retried: 0,
+        warned: 0,
+        issues: [],
+        clips: [],
+    });
+    assert.deepStrictEqual(view.qc, { checked: 0, passed: 0, retried: 0, warned: 0 });
+});

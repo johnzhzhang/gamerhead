@@ -1,5 +1,5 @@
 {
-  "name": "GamerHeads ver. Alpha 1.0",
-  "description": "An AI-powered tool that analyzes gameplay footage to generate high-energy streamer scripts using Nano Banana and Veo 3.1",
+  "name": "GamerHeads",
+  "description": "An AI-powered tool that analyzes gameplay footage to generate gaming streamer commentary videos using Gemini 4, Nano Banana 3, and Gemini Omni 1.2",
   "requestFramePermissions": []
 }

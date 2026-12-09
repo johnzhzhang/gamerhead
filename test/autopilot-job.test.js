@@ -25,6 +25,9 @@ import {
     useUploadedAvatar,
     approveAvatar,
     avatarUriForVariant,
+    startFrameUriForClip,
+    applyMoodFrame,
+    seriousMoodFrameKeyForVariant,
     applyScript,
     applyClip,
     applyCompose,
@@ -1099,4 +1102,82 @@ test('summarise stays backward-compatible with legacy Datastore jobs lacking cli
         clips: [],
     });
     assert.deepStrictEqual(view.qc, { checked: 0, passed: 0, retried: 0, warned: 0 });
+});
+
+// ── v1.8 seamless continuity & emotion-matched mood start frames ─────────────
+
+test('seamlessContinuity serialises shots within each variant while running variants in parallel', () => {
+    let job = makeJob({ variantCount: 2, seamlessContinuity: true });
+    job = setAvatarCandidates(job, [{ gcsUri: `gs://${BUCKET}/a.png` }]);
+    job = approveAvatar(job, [0]).job;
+    job = applyScript(job, 0, segments(3), { maxClipsPerJob: 60 }).job;
+    job = applyScript(job, 1, segments(3), { maxClipsPerJob: 60 }).job;
+
+    const claimed = new Set();
+    const a1 = nextAction(job, { exclude: claimed });
+    assert.deepStrictEqual(a1, { type: ACTION.GENERATE_CLIP, variantIdx: 0, clipIdx: 0 });
+    claimed.add(actionKey(a1));
+
+    // Variant 0 clip 1 MUST wait for clip 0 to land; worker moves to Variant 1 clip 0 instead.
+    const a2 = nextAction(job, { exclude: claimed });
+    assert.deepStrictEqual(a2, { type: ACTION.GENERATE_CLIP, variantIdx: 1, clipIdx: 0 });
+    claimed.add(actionKey(a2));
+
+    // Neither variant has clip 0 finished yet, so nothing else can start.
+    assert.strictEqual(nextAction(job, { exclude: claimed }).type, ACTION.NOTHING);
+    assert.strictEqual(isActionOutstanding(job, { type: ACTION.GENERATE_CLIP, variantIdx: 0, clipIdx: 1 }), false);
+
+    // Once Variant 0 clip 0 lands, Variant 0 clip 1 unlocks immediately.
+    job = applyClip(job, 0, 0, `gs://${BUCKET}/v0c0.mp4`);
+    assert.strictEqual(isActionOutstanding(job, { type: ACTION.GENERATE_CLIP, variantIdx: 0, clipIdx: 1 }), true);
+    const a3 = nextAction(job, { exclude: claimed });
+    assert.deepStrictEqual(a3, { type: ACTION.GENERATE_CLIP, variantIdx: 0, clipIdx: 1 });
+});
+
+test('moodStartFrame schedules one shared serious start frame before serious shots and skips cozy shots', () => {
+    let cozyJob = makeJob({ variantCount: 1, moodStartFrame: true, seamlessContinuity: true });
+    cozyJob = setAvatarCandidates(cozyJob, [{ gcsUri: `gs://${BUCKET}/base.jpg` }]);
+    cozyJob = approveAvatar(cozyJob, [0]).job;
+    cozyJob = applyScript(cozyJob, 0, [
+        { id: 1, startTime: '0:00', endTime: '0:09', duration: 9, sceneMood: 'cozy_warm', prompt: 'smiles', dialogue: 'Cozy game!' },
+    ], { maxClipsPerJob: 60 }).job;
+    assert.strictEqual(nextAction(cozyJob).type, ACTION.GENERATE_CLIP, 'cozy scripts do not generate a serious mood frame');
+    assert.strictEqual(startFrameUriForClip(cozyJob, 0, 0), `gs://${BUCKET}/base.jpg`);
+
+    // Serious script triggers GENERATE_MOOD_FRAME once before clip 0
+    let sadJob = makeJob({ variantCount: 2, moodStartFrame: true, seamlessContinuity: true });
+    sadJob = setAvatarCandidates(sadJob, [{ gcsUri: `gs://${BUCKET}/base.jpg` }]);
+    sadJob = approveAvatar(sadJob, [0]).job;
+    const sadSegs = [
+        { id: 1, startTime: '0:00', endTime: '0:10', duration: 10, sceneMood: 'dramatic_sad', prompt: 'worried', dialogue: 'She is freezing!' },
+        { id: 2, startTime: '0:10', endTime: '0:19', duration: 9, sceneMood: 'relieved_hopeful', prompt: 'relieved', dialogue: 'Safe now!' },
+    ];
+    sadJob = applyScript(sadJob, 0, sadSegs, { maxClipsPerJob: 60 }).job;
+    sadJob = applyScript(sadJob, 1, sadSegs, { maxClipsPerJob: 60 }).job;
+
+    const moodKey = seriousMoodFrameKeyForVariant(sadJob, 0);
+    assert.strictEqual(moodKey, '0:serious');
+
+    const first = nextAction(sadJob);
+    assert.deepStrictEqual(first, { type: ACTION.GENERATE_MOOD_FRAME, moodKey: '0:serious' });
+
+    // While mood frame is in-flight, serious clips wait rather than starting with the unadjusted avatar.
+    const whileBusy = nextAction(sadJob, { exclude: new Set([actionKey(first)]) });
+    assert.strictEqual(whileBusy.type, ACTION.NOTHING);
+
+    // Once mood frame lands, both variants immediately unlock and reuse the same serious start frame.
+    sadJob = applyMoodFrame(sadJob, '0:serious', `gs://${BUCKET}/serious.jpg`);
+    assert.strictEqual(startFrameUriForClip(sadJob, 0, 0), `gs://${BUCKET}/serious.jpg`);
+    assert.strictEqual(startFrameUriForClip(sadJob, 1, 0), `gs://${BUCKET}/serious.jpg`);
+    assert.strictEqual(nextAction(sadJob).type, ACTION.GENERATE_CLIP);
+    assert.strictEqual(summarise(sadJob).avatar.moodFrameReady, true);
+
+    // Fail-open: empty string mood frame falls back to base avatar cleanly without looping.
+    const failOpen = applyMoodFrame(
+        { ...sadJob, avatar: { ...sadJob.avatar, moodFrames: {} } },
+        '0:serious',
+        '',
+    );
+    assert.strictEqual(startFrameUriForClip(failOpen, 0, 0), `gs://${BUCKET}/base.jpg`);
+    assert.strictEqual(nextAction(failOpen).type, ACTION.GENERATE_CLIP);
 });

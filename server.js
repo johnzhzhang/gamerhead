@@ -34,6 +34,7 @@ import {
     isSeriousMood,
     resolveEffectiveDevice,
     buildAvatarPrompt,
+    buildMoodStartFramePrompt,
     sanitizeActionPrompt,
     buildAutopilotScriptPrompt,
     buildTightenDialoguePrompt,
@@ -63,6 +64,8 @@ import {
     useUploadedAvatar,
     approveAvatar,
     avatarUriForVariant,
+    startFrameUriForClip,
+    applyMoodFrame,
     applyScript,
     applyClip,
     applyCompose,
@@ -82,8 +85,17 @@ import {
     gameplayForVariant,
     briefForVariant,
 } from './lib/autopilot-job.js';
-import { composeVideo, probeMedia, measureGreenScreenImage, computeLayout } from './lib/compose.js';
+import {
+    composeVideo,
+    probeMedia,
+    probeClipStreams,
+    concatClipsSafely,
+    sliceVideoTail,
+    measureGreenScreenImage,
+    computeLayout,
+} from './lib/compose.js';
 import { buildSubtitleAss } from './lib/subtitles.js';
+import { validateDownloadVideoUri, extractVeoVideoPayload } from './lib/security.js';
 
 const require = createRequire(import.meta.url);
 const multer = require('multer');
@@ -167,16 +179,56 @@ if (basicAuthUsersStr) {
         res.status(401).send('Authentication required.');
     });
 } else {
-    console.log(`🔓 [Auth] No Basic Auth configured. Relying on IAP or public access.`);
-    
-    // IAP Identity Extraction Middleware
-    app.use((req, res, next) => {
-        const iapEmail = req.headers['x-goog-authenticated-user-email'];
-        if (iapEmail) {
-            req.userEmail = iapEmail.replace('accounts.google.com:', '');
-        }
-        next();
-    });
+    const IAP_JWT_AUDIENCE = (process.env.IAP_JWT_AUDIENCE || '').trim();
+    if (IAP_JWT_AUDIENCE) {
+        console.log(`🔒 [Auth] IAP JWT cryptographic verification enabled.`);
+        let iapAuthClient = null;
+        let iapKeysCache = { keys: null, expiresAt: 0 };
+        const verifyIapAssertion = async (assertion) => {
+            if (!iapAuthClient) {
+                const { OAuth2Client } = await import('google-auth-library');
+                iapAuthClient = new OAuth2Client();
+            }
+            if (!iapKeysCache.keys || Date.now() >= iapKeysCache.expiresAt) {
+                const res = await iapAuthClient.getIapPublicKeys();
+                iapKeysCache = { keys: res.pubkeys, expiresAt: Date.now() + 60 * 60 * 1000 };
+            }
+            const ticket = await iapAuthClient.verifySignedJwtWithCertsAsync(
+                assertion,
+                iapKeysCache.keys,
+                IAP_JWT_AUDIENCE,
+                ['https://cloud.google.com/iap']
+            );
+            return ticket.getPayload();
+        };
+
+        app.use(async (req, res, next) => {
+            if (req.path === '/healthz' || req.path === '/api/health') return next();
+            const assertion = req.headers['x-goog-iap-jwt-assertion'];
+            if (typeof assertion === 'string' && assertion) {
+                try {
+                    const payload = await verifyIapAssertion(assertion);
+                    if (payload?.email) req.userEmail = payload.email;
+                    return next();
+                } catch (err) {
+                    console.warn('[Auth] Invalid IAP JWT assertion:', err.message);
+                    return res.status(401).json({ error: 'Invalid IAP authentication assertion.' });
+                }
+            }
+            return res.status(401).json({ error: 'Missing IAP authentication assertion.' });
+        });
+    } else {
+        console.log(`🔓 [Auth] No Basic Auth configured. Relying on IAP or public access (set IAP_JWT_AUDIENCE to enforce cryptographic IAP JWT verification).`);
+
+        // IAP Identity Extraction Middleware
+        app.use((req, res, next) => {
+            const iapEmail = req.headers['x-goog-authenticated-user-email'];
+            if (iapEmail) {
+                req.userEmail = iapEmail.replace('accounts.google.com:', '');
+            }
+            next();
+        });
+    }
 }
 
 // --- GOOGLE SIGN-IN CONFIG ---
@@ -617,39 +669,58 @@ apiRouter.delete('/projects/:id', async (req, res) => {
     }
 });
 
-apiRouter.post('/log', async (req, res) => {
+/**
+ * Persist a GenerationLog entry (best-effort) so both interactive Studio and
+ * server-side Autopilot runs appear in the Admin dashboard.
+ */
+const recordGenerationLog = async ({
+    userId = 'autopilot',
+    userEmail = null,
+    type,
+    model,
+    status = 'success',
+    meta = null,
+    timestamp = new Date(),
+}) => {
     const entry = {
-        ...req.body,
-        userEmail: req.userEmail || req.body.userEmail || null,
-        timestamp: req.body.timestamp ? new Date(req.body.timestamp) : new Date(),
-        _serverTime: new Date()
+        userId: String(userId || userEmail || 'autopilot'),
+        userEmail: userEmail || null,
+        type,
+        model: String(model || ''),
+        status,
+        ...(meta ? { meta } : {}),
+        timestamp: timestamp instanceof Date ? timestamp : new Date(timestamp),
+        _serverTime: new Date(),
     };
-
     const database = getDb();
-    try {
-        if (database) {
-            try {
-                // Datastore API: Create a key and entity
-                const key = database.key('GenerationLog');
-                const entity = {
-                    key: key,
-                    data: entry
-                };
-                await database.save(entity);
-            } catch (dbErr) {
-                console.warn("⚠️ [API] Datastore save failed, falling back to mock storage:", dbErr.message);
-                mockDbStore.logs.unshift(entry);
-                if (mockDbStore.logs.length > 2000) mockDbStore.logs.pop();
-            }
-        } else {
-            mockDbStore.logs.unshift(entry);
-            // Limit mock storage to prevent overflow during long dev sessions
-            if (mockDbStore.logs.length > 2000) mockDbStore.logs.pop();
+    if (database) {
+        try {
+            await database.save({
+                key: database.key('GenerationLog'),
+                data: entry,
+                excludeFromIndexes: ['meta'],
+            });
+            return;
+        } catch (dbErr) {
+            console.warn('⚠️ [Log] Datastore save failed, falling back to mock storage:', dbErr.message);
         }
+    }
+    mockDbStore.logs.unshift(entry);
+    if (mockDbStore.logs.length > 2000) mockDbStore.logs.pop();
+};
+
+apiRouter.post('/log', async (req, res) => {
+    try {
+        await recordGenerationLog({
+            ...req.body,
+            userId: req.body?.userId || req.userEmail || 'unknown',
+            userEmail: req.userEmail || req.body?.userEmail || null,
+            timestamp: req.body?.timestamp ? new Date(req.body.timestamp) : new Date(),
+        });
         res.status(200).json({ saved: true });
     } catch (e) {
-        console.error("❌ [API] Log save failed:", e);
-        res.status(500).json({ error: "Failed to save log" });
+        console.error('❌ [API] Log save failed:', e);
+        res.status(500).json({ error: 'Failed to save log' });
     }
 });
 
@@ -914,6 +985,15 @@ const parsedQcRetries = rawQcRetries !== undefined && String(rawQcRetries).trim(
 const AUTOPILOT_QC_MAX_RETRIES = Number.isFinite(parsedQcRetries)
     ? Math.min(2, Math.max(0, Math.floor(parsedQcRetries)))
     : 1;
+// v1.8: Omni 1.2 native video extend continuity (chains shots sequentially via
+// sliding-window extend + frame-accurate slice) & same-person mood start frame
+// for serious/tragic/urgent shots. Both default ON; set to 0 to disable.
+const AUTOPILOT_CONTINUITY_ENABLED = !/^(0|false|no|off)$/i.test(
+    String(process.env.AUTOPILOT_CONTINUITY_ENABLED ?? '1').trim()
+) && /omni-1\.[12]/i.test(VIDEO_MODEL_DEFAULT);
+const AUTOPILOT_MOOD_STARTFRAME_ENABLED = !/^(0|false|no|off)$/i.test(
+    String(process.env.AUTOPILOT_MOOD_STARTFRAME_ENABLED ?? '1').trim()
+);
 
 const isRaiBlockError = (code, message) => (
     code === 'content_blocked'
@@ -1095,27 +1175,37 @@ const signedReadUrl = async (gcsUri, { ttlMs = 60 * 60 * 1000, downloadAs = null
  * Returns the new gs://bucket/object URI.
  */
 const copyVideoToBucket = async (sourceUri) => {
-    const token = await getAccessToken();
+    const check = validateDownloadVideoUri(sourceUri, {
+        ownBucket: GCS_BUCKET_NAME,
+        allowManagedTempBuckets: true,
+    });
+    if (!check.ok) {
+        throw new Error(`Refused to copy unallowlisted video URI: ${check.error}`);
+    }
 
-    // Download from Veo temp storage
-    const resp = await fetch(sourceUri, {
-        headers: { 'Authorization': `Bearer ${token}` }
+    const objectName = `videos/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`;
+    const storage = getStorage();
+    const destFile = storage.bucket(GCS_BUCKET_NAME).file(objectName);
+
+    if (check.kind === 'gcs') {
+        await storage.bucket(check.bucket).file(check.object).copy(destFile);
+        const destUri = `gs://${GCS_BUCKET_NAME}/${objectName}`;
+        console.log(`[GCS] Video copied to ${destUri}`);
+        return destUri;
+    }
+
+    const token = await getAccessToken();
+    const resp = await fetch(check.uri, {
+        headers: { 'Authorization': `Bearer ${token}` },
+        redirect: 'error',
     });
     if (!resp.ok) {
         const errText = await resp.text().catch(() => resp.statusText);
         throw new Error(`Failed to download video from Veo (${resp.status}): ${errText}`);
     }
 
-    // Build destination object name: videos/<timestamp>-<random>.mp4
-    const objectName = `videos/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`;
-
-    const storage = getStorage();
-    const bucket = storage.bucket(GCS_BUCKET_NAME);
-    const file = bucket.file(objectName);
-
-    // Stream upload
     await new Promise((resolve, reject) => {
-        const writeStream = file.createWriteStream({
+        const writeStream = destFile.createWriteStream({
             contentType: resp.headers.get('content-type') || 'video/mp4',
             resumable: false,
         });
@@ -1552,6 +1642,44 @@ const startOmniInteraction = async ({ modelId, prompt, frameUri, ratio, secs, re
     }
 };
 
+/**
+ * Start a native video-extension interaction on Gemini Omni 1.2 Flash
+ * (`task: 'extend'`, 3–10 s extension concatenated onto the input video).
+ *
+ * NOTE: Verified against the live Interactions API — `aspect_ratio` MUST NOT
+ * be set in `response_format` for `extend` tasks (inherited from input video).
+ */
+const startOmniExtendInteraction = async ({ modelId, prompt, prevVideoUri, secs }) => {
+    const extSecs = Math.min(10, Math.max(3, Math.round(Number(secs) || 8)));
+    const body = {
+        model: modelId,
+        background: true,
+        input: [
+            { type: 'text', text: prompt },
+            { type: 'video', uri: prevVideoUri, mime_type: 'video/mp4' },
+        ],
+        response_format: [{
+            type: 'video',
+            delivery: 'uri',
+            gcs_uri: `gs://${GCS_BUCKET_NAME}/videos/`,
+            duration: `${extSecs}s`,
+        }],
+        generation_config: { video_config: { task: 'extend' } },
+    };
+
+    console.log(`[Omni] extend request — model=${modelId} duration=${extSecs}s from=${prevVideoUri}`);
+    try {
+        const interaction = await callInteractions('', body);
+        if (!interaction?.id) {
+            throw new Error('Interactions API (extend) did not return an interaction id: ' + JSON.stringify(interaction).slice(0, 300));
+        }
+        return interaction.id;
+    } catch (err) {
+        if (/too_many_requests|Quota exceeded/i.test(err.message)) err.isQuota = true;
+        throw err;
+    }
+};
+
 /** Start a Veo long-running video generation. Returns the operation name. */
 const startVeoOperation = async ({ modelId, prompt, imageBase64, imageMimeType = 'image/png', ratio, durationSeconds }) => {
     const ai = getVeoClient();  // Veo is only available in us-central1
@@ -1950,19 +2078,9 @@ apiRouter.get('/gemini/video-operation', async (req, res) => {
             return res.json({ done: true, error: `Video blocked by Vertex AI safety filter. Try rephrasing the prompt. (${reason})` });
         }
 
-        // Try multiple possible response paths for video URI
-        // GenerateVideoResponse uses: response.videos[0].gcsUri
-        const videoUri = operation.response?.videos?.[0]?.gcsUri
-                      || operation.response?.videos?.[0]?.uri
-                      || operation.response?.generatedVideos?.[0]?.video?.uri
-                      || operation.response?.generatedVideos?.[0]?.video?.gcsUri
-                      || operation.response?.generatedSamples?.[0]?.video?.uri
-                      || operation.response?.generatedSamples?.[0]?.video?.gcsUri;
-
-        // Veo may return video bytes directly (bytesBase64Encoded) instead of a GCS URI
-        const videoBase64 = operation.response?.videos?.[0]?.bytesBase64Encoded
-                         || operation.response?.generatedVideos?.[0]?.video?.bytesBase64Encoded
-                         || operation.response?.generatedSamples?.[0]?.video?.bytesBase64Encoded;
+        // Extract either GCS URI or inline base64 bytes (covers videos[],
+        // generatedVideos[], generatedSamples[], bytesBase64Encoded, videoBytes).
+        const { uri: videoUri, base64: videoBase64 } = extractVeoVideoPayload(operation);
 
         if (!videoUri && !videoBase64) {
             return res.json({ done: true, error: 'No video URI returned. Response: ' + JSON.stringify(operation.response) });
@@ -2012,38 +2130,38 @@ apiRouter.get('/gemini/video-operation', async (req, res) => {
 });
 
 // GET /api/gemini/download-video?uri=xxx
-// Streams video to client.
-// - gs://bucket/object  → read via Storage SDK (customer bucket or Veo bucket)
-// - https://...         → fetch with ADC Bearer token (legacy Veo HTTP URIs)
+// Streams video to client with strict SSRF & bucket allowlist validation.
+// - gs://<ownBucket>/...  → read via Storage SDK
+// - https://<allowlisted Google Vertex AI host>/... → fetch with ADC token (no redirects)
 apiRouter.get('/gemini/download-video', async (req, res) => {
-    const { uri } = req.query;
-    if (!uri) return res.status(400).json({ error: 'uri is required' });
+    const check = validateDownloadVideoUri(req.query?.uri, {
+        ownBucket: GCS_BUCKET_NAME,
+        allowManagedTempBuckets: true,
+    });
+    if (!check.ok) {
+        return res.status(check.status).json({ error: check.error });
+    }
 
     try {
         res.setHeader('Content-Type', 'video/mp4');
         res.setHeader('Cache-Control', 'no-store');
 
-        if (uri.startsWith('gs://')) {
-            // Parse gs://bucket/object
-            const withoutScheme = uri.slice(5);
-            const slashIdx = withoutScheme.indexOf('/');
-            if (slashIdx === -1) return res.status(400).json({ error: 'Invalid GCS URI' });
-            const bucketName = withoutScheme.slice(0, slashIdx);
-            const objectName = withoutScheme.slice(slashIdx + 1);
-
-            console.log(`[GCS] Streaming gs://${bucketName}/${objectName}`);
+        if (check.kind === 'gcs') {
+            console.log(`[GCS] Streaming gs://${check.bucket}/${check.object}`);
             const storage = getStorage();
-            const readStream = storage.bucket(bucketName).file(objectName).createReadStream();
+            const readStream = storage.bucket(check.bucket).file(check.object).createReadStream();
             readStream.on('error', (err) => {
                 console.error('[GCS] Read stream error:', err);
                 if (!res.headersSent) res.status(500).json({ error: err.message });
             });
             readStream.pipe(res);
         } else {
-            // Legacy: HTTP URI from Veo temp storage — fetch with Bearer token
+            // Allowlisted Google Vertex AI HTTPS URI — fetch with Bearer token and
+            // disallow redirects so tokens can never be forwarded to foreign hosts.
             const token = await getAccessToken();
-            const videoResp = await fetch(uri, {
-                headers: { 'Authorization': `Bearer ${token}` }
+            const videoResp = await fetch(check.uri, {
+                headers: { 'Authorization': `Bearer ${token}` },
+                redirect: 'error',
             });
 
             if (!videoResp.ok) {
@@ -2221,23 +2339,11 @@ apiRouter.post('/gemini/stitch-clips', upload.any(), async (req, res) => {
             clipPaths.push(p);
         }
 
-        // 生成 FFmpeg concat filelist
-        const fileListContent = clipPaths.map(p => `file '${p}'`).join('\n');
-        const fileListPath = path.join(tmpDir, 'filelist.txt');
-        await writeFile(fileListPath, fileListContent);
-
-        // 运行 FFmpeg 无损拼接
+        // 安全拼接：同构流走无损 -c copy，异构流（如 Omni 1.2 与 Veo 3.1 混拼）自动归一化重编码
         const concatPath = path.join(tmpDir, 'concat.mp4');
-        await execFileAsync('ffmpeg', [
-            '-f', 'concat',
-            '-safe', '0',
-            '-i', fileListPath,
-            '-c', 'copy',
-            '-y',
-            concatPath
-        ]);
+        const concatInfo = await concatClipsSafely(clipPaths, concatPath, tmpDir);
 
-        console.log(`[FFmpeg] Stitched ${files.length} clips → ${concatPath}`);
+        console.log(`[FFmpeg] Stitched ${files.length} clips (${concatInfo.mode}) → ${concatPath}`);
 
         // 有字幕：按视频尺寸自适应样式，烧入字幕
         let outPath = concatPath;
@@ -2539,22 +2645,15 @@ const downloadGcsToFile = async (gcsUri, destPath) => {
 };
 
 /**
- * Concatenate clips without re-encoding.
- *
- * Stream copy works because every clip comes from the same model at the same
- * resolution; it also keeps the streamer track pristine for the composite.
+ * Concatenate clips safely: uses zero-loss `-c copy` when all clips share
+ * codec/resolution/fps/audio, and automatically normalizes & re-encodes when
+ * heterogeneous clips are mixed (e.g., Omni 1.2 + Veo 3.1 fallback).
  */
 const concatClipFiles = async (clipPaths, outPath, tmpDir) => {
-    if (!clipPaths.length) throw new Error('No clips to concatenate');
-    if (clipPaths.length === 1) {
-        await execFileAsync('ffmpeg', ['-hide_banner', '-y', '-i', clipPaths[0], '-c', 'copy', outPath]);
-        return outPath;
+    const info = await concatClipsSafely(clipPaths, outPath, tmpDir);
+    if (info.mode === 'reencode') {
+        console.log(`[Autopilot] concat normalized heterogeneous clips (${info.reason})`);
     }
-    const listPath = path.join(tmpDir, 'filelist.txt');
-    await writeFile(listPath, clipPaths.map((p) => `file '${p}'`).join('\n'));
-    await execFileAsync('ffmpeg', [
-        '-hide_banner', '-f', 'concat', '-safe', '0', '-i', listPath, '-c', 'copy', '-y', outPath,
-    ]);
     return outPath;
 };
 
@@ -2906,12 +3005,7 @@ const awaitVideoHandle = async ({ operationName, api }, { timeoutMs = 10 * 60 * 
         if (api === 'veo') {
             const op = await fetchVeoOperation(operationName);
             if (!op.done) continue;
-            const uri = op.response?.videos?.[0]?.gcsUri
-                || op.response?.videos?.[0]?.uri
-                || op.response?.generatedVideos?.[0]?.video?.gcsUri
-                || op.response?.generatedVideos?.[0]?.video?.uri
-                || op.response?.generatedSamples?.[0]?.video?.gcsUri
-                || op.response?.generatedSamples?.[0]?.video?.uri;
+            const { uri, base64: b64 } = extractVeoVideoPayload(op);
             if (uri) {
                 let finalUri = uri;
                 if (GCS_BUCKET_NAME && !finalUri.startsWith(`gs://${GCS_BUCKET_NAME}/`)) {
@@ -2923,9 +3017,6 @@ const awaitVideoHandle = async ({ operationName, api }, { timeoutMs = 10 * 60 * 
                 }
                 return { gcsUri: finalUri };
             }
-            const b64 = op.response?.videos?.[0]?.bytesBase64Encoded
-                || op.response?.generatedVideos?.[0]?.video?.bytesBase64Encoded
-                || op.response?.generatedSamples?.[0]?.video?.bytesBase64Encoded;
             if (b64 && GCS_BUCKET_NAME) {
                 const objectName = `videos/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`;
                 await getStorage().bucket(GCS_BUCKET_NAME).file(objectName)
@@ -3127,17 +3218,194 @@ const shortenDialogueForQcRetry = async ({ segment, job, isFinalShot }) => {
     return null;
 };
 
-/** Render a single video take (Omni 1.2 + RAI retry + <=8s Veo rescue). */
+/**
+ * Slice the newly generated tail from an Omni 1.2 `extend` output (which
+ * concatenates the previous clip + the new 3–10 s extension) and persist it
+ * to GCS as a standalone clip so per-clip QC and >40 s multi-shot chains work.
+ */
+const sliceExtendedClipToBucket = async ({ extendedGcsUri, prevClipGcsUri }) => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'gh-ext-'));
+    try {
+        const prevPath = path.join(tmpDir, 'prev.mp4');
+        const extPath = path.join(tmpDir, 'extended.mp4');
+        const tailPath = path.join(tmpDir, 'tail.mp4');
+
+        await Promise.all([
+            downloadGcsToFile(prevClipGcsUri, prevPath),
+            downloadGcsToFile(extendedGcsUri, extPath),
+        ]);
+
+        const prevProbe = await probeClipStreams(prevPath);
+        const extProbe = await probeClipStreams(extPath);
+        const cutPoint = prevProbe.videoDuration || prevProbe.duration;
+        if (!(cutPoint > 0) || extProbe.duration <= cutPoint + 1.5) {
+            throw new Error(
+                `Extended output (${extProbe.duration.toFixed(2)}s) is not longer than input (${cutPoint.toFixed(2)}s)`
+            );
+        }
+
+        const fps = prevProbe.fps > 0 ? Math.round(prevProbe.fps) : 24;
+        const sliced = await sliceVideoTail(extPath, cutPoint, tailPath, { fps });
+        if (!(sliced.duration >= 2.0)) {
+            throw new Error(`Sliced extension too short (${sliced.duration.toFixed(2)}s)`);
+        }
+
+        const objectName = `videos/ext-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp4`;
+        await getStorage().bucket(GCS_BUCKET_NAME).upload(tailPath, {
+            destination: objectName,
+            metadata: { contentType: 'video/mp4' },
+        });
+        const gcsUri = `gs://${GCS_BUCKET_NAME}/${objectName}`;
+        console.log(
+            `[Autopilot] Omni extend sliced ${extProbe.duration.toFixed(2)}s @ ${cutPoint.toFixed(2)}s `
+            + `→ ${sliced.duration.toFixed(2)}s (${gcsUri})`
+        );
+        return gcsUri;
+    } finally {
+        await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+};
+
+/**
+ * Generate a same-person concerned/serious start frame from the user-approved
+ * avatar via Nano Banana 3 so tragic/crisis shots never open with a smile.
+ */
+const generateMoodStartFrame = async (job, moodKey) => {
+    const avatarIdx = Number(String(moodKey || '').split(':')[0]);
+    const baseAvatarUri = job.avatar?.candidates?.find((c) => c.idx === avatarIdx)?.gcsUri
+        || avatarUriForVariant(job, 0);
+    if (!baseAvatarUri) throw new Error('No base avatar available for mood start frame');
+
+    const base64 = await gcsObjectToBase64(baseAvatarUri);
+    const ratio = avatarRatioFor(job.spec);
+    const removeBackground = Boolean(job.spec.removeBackground);
+    const ai = getVertexAIGlobalClient();
+    const attempts = removeBackground ? 1 + GREENSCREEN_RETRIES : 1;
+    let bestFallback = null;
+
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        const promptText = buildMoodStartFramePrompt({
+            userPrompt: job.spec.avatarPrompt,
+            gamingDevice: job.spec.gamingDevice,
+            removeBackground,
+            retryAttempt: attempt - 1,
+        });
+        const response = await ai.models.generateContent({
+            model: AVATAR_IMAGE_MODEL,
+            contents: [{
+                role: 'user',
+                parts: [
+                    { text: promptText },
+                    { inlineData: { mimeType: imageMimeFromUri(baseAvatarUri), data: base64 } },
+                ],
+            }],
+            config: avatarModelConfig({ modelId: AVATAR_IMAGE_MODEL, aspectRatio: ratio, attempt }),
+        });
+        const part = extractGeneratedImagePart(response);
+        if (!part) continue;
+        const out = { imageData: part.inlineData.data, mimeType: part.inlineData.mimeType || 'image/jpeg' };
+        if (!removeBackground) {
+            const gcsUri = await uploadImageToBucket({
+                base64: out.imageData,
+                mimeType: out.mimeType,
+                label: 'autopilot-mood-serious',
+                prefix: `autopilot/${job.id}`,
+            });
+            return gcsUri;
+        }
+        let check = null;
+        try {
+            check = await measureGreenScreenImage(Buffer.from(out.imageData, 'base64'));
+        } catch (err) {
+            console.warn('[Autopilot] mood frame green-screen check failed:', err.message);
+        }
+        if (!check || check.isGreenScreen) {
+            return uploadImageToBucket({
+                base64: out.imageData,
+                mimeType: out.mimeType,
+                label: 'autopilot-mood-serious',
+                prefix: `autopilot/${job.id}`,
+            });
+        }
+        if (!bestFallback || check.fraction > (bestFallback.greenScreen?.fraction ?? -1)) {
+            bestFallback = { ...out, greenScreen: check };
+        }
+    }
+    if (bestFallback) {
+        return uploadImageToBucket({
+            base64: bestFallback.imageData,
+            mimeType: bestFallback.mimeType,
+            label: 'autopilot-mood-serious',
+            prefix: `autopilot/${job.id}`,
+        });
+    }
+    throw new Error('Mood start frame generation returned no image');
+};
+
+/**
+ * Render a single video take:
+ *  - When `prevClipUri` is supplied (v1.8 seamless continuity, <=10s Omni 1.2),
+ *    extends natively from the previous clip and slices out the new tail so
+ *    voice timbre, lighting, and hand/phone pose continue seamlessly.
+ *  - Falls back cleanly to image-to-video from `frameUri` (and <=8s Veo rescue
+ *    on RAI exhaustion) if extend fails.
+ */
 const renderSingleClipTake = async ({
     job,
     variantIdx,
     clipIdx,
     segment,
     frameUri,
+    prevClipUri = null,
     ratio,
     secs,
     qcFeedback = [],
 }) => {
+    const canExtend = Boolean(prevClipUri)
+        && isInteractionsModel(VIDEO_MODEL_DEFAULT)
+        && /omni-1\.[12]/i.test(VIDEO_MODEL_DEFAULT)
+        && secs <= 10;
+
+    if (canExtend) {
+        const maxExtendAttempts = 1 + Math.min(1, VIDEO_BLOCK_RETRIES_DEFAULT);
+        for (let extAttempt = 1; extAttempt <= maxExtendAttempts; extAttempt += 1) {
+            const extendPrompt = buildClipVideoPrompt({
+                segment,
+                gamingDevice: job.spec.gamingDevice,
+                avatarPrompt: job.spec.avatarPrompt,
+                toneMode: job.spec.toneMode,
+                softened: extAttempt > 1,
+                isExtension: true,
+                qcFeedback,
+            });
+            try {
+                const interactionId = await startOmniExtendInteraction({
+                    modelId: VIDEO_MODEL_DEFAULT,
+                    prompt: extendPrompt,
+                    prevVideoUri: prevClipUri,
+                    secs,
+                });
+                const { gcsUri: rawExtendedUri } = await awaitVideoHandle({
+                    operationName: interactionId,
+                    api: 'interactions',
+                });
+                const slicedUri = await sliceExtendedClipToBucket({
+                    extendedGcsUri: rawExtendedUri,
+                    prevClipGcsUri: prevClipUri,
+                });
+                return { gcsUri: slicedUri, usedVeo: false, veoReserved: false, extended: true };
+            } catch (err) {
+                const blocked = isRaiBlockError(err.code, err.message);
+                console.warn(
+                    `[Autopilot] ${job.id} v${variantIdx} clip ${clipIdx} Omni extend `
+                    + `attempt ${extAttempt}/${maxExtendAttempts} failed (${err.code || err.message}); `
+                    + `${blocked && extAttempt < maxExtendAttempts ? 'retrying extend' : 'falling back to image-to-video'}`
+                );
+                if (!blocked) break;
+            }
+        }
+    }
+
     let attempt = 0;
     let lastErr = null;
     // Omni's RAI filter rejects photorealistic people non-deterministically;
@@ -3166,7 +3434,7 @@ const renderSingleClipTake = async ({
                 noLastResort: true,
             });
             const { gcsUri } = await awaitVideoHandle(started);
-            return { gcsUri, usedVeo: started.api === 'veo', veoReserved: false };
+            return { gcsUri, usedVeo: started.api === 'veo', veoReserved: false, extended: false };
         } catch (err) {
             lastErr = err;
             const blocked = isRaiBlockError(err.code, err.message);
@@ -3210,7 +3478,7 @@ const renderSingleClipTake = async ({
             durationSeconds: snapVeoDuration(secs),
         });
         const { gcsUri } = await awaitVideoHandle({ operationName: op, api: 'veo' });
-        return { gcsUri, usedVeo: true, veoReserved: true };
+        return { gcsUri, usedVeo: true, veoReserved: true, extended: false };
     }
 
     if (canRescueWithVeo) {
@@ -3221,27 +3489,22 @@ const renderSingleClipTake = async ({
 };
 
 /**
- * Produce one clip for a variant, gated by v1.7 automated clip QC.
- *
- * When AUTOPILOT_QC_ENABLED is on (default), each rendered clip is inspected by
- * both FFmpeg audio analysis (<100ms) and Gemini 4 Hydrogen (LOW thinking). On
- * any detected defect (phone screen leak, fake UI/URL, speech cutoff, stall or
- * repeat, tone mismatch), ONLY this clip is regenerated up to
- * AUTOPILOT_QC_MAX_RETRIES times with targeted corrective instructions (and a
- * ~15% dialogue trim on cutoffs). The best candidate is always kept so QC never
- * throws away a usable variant.
+ * Produce one clip for a variant, gated by v1.7 automated clip QC and v1.8
+ * seamless Omni 1.2 extend + emotion-matched mood start frames.
  */
 const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
     const variant = job.variants.find((v) => v.idx === variantIdx);
     const segment = variant.scriptSegments[clipIdx];
-    const avatarUri = avatarUriForVariant(job, variantIdx);
-    if (!avatarUri) throw new Error('No approved avatar for this variant');
+    const frameUri = startFrameUriForClip(job, variantIdx, clipIdx);
+    if (!frameUri) throw new Error('No approved avatar for this variant');
 
     const ratio = job.spec.layoutType === 'stacked'
         ? (job.spec.targetRatio === '9:16' ? '16:9' : '9:16')
         : job.spec.targetRatio;
 
-    const frameUri = avatarUri;   // always seed from the approved streamer image
+    const prevClipUri = (job.spec.seamlessContinuity && clipIdx > 0)
+        ? (variant.clipUris[clipIdx - 1] || null)
+        : null;
     const maxSecs = maxDurationForVideoModel(VIDEO_MODEL_DEFAULT);
     const secs = Math.min(maxSecs, Math.max(3, Math.round(Number(segment.duration) || 8)));
     const isFinalShot = clipIdx === variant.scriptSegments.length - 1;
@@ -3263,14 +3526,12 @@ const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
                 clipIdx,
                 segment: workingSegment,
                 frameUri,
+                prevClipUri,
                 ratio,
                 secs,
                 qcFeedback,
             });
         } catch (err) {
-            // If a retry take fails (e.g., transient RAI block or quota), fall
-            // back to the best candidate we already rendered rather than failing
-            // the whole variant.
             if (candidates.length > 0) {
                 console.warn(
                     `[Autopilot] ${job.id} v${variantIdx} clip ${clipIdx} QC retry `
@@ -3289,6 +3550,7 @@ const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
                 gcsUri: take.gcsUri,
                 usedVeo: anyUsedVeo,
                 veoReserved: anyVeoReserved,
+                extended: Boolean(take.extended),
                 qc: null,
                 updatedDialogue: null,
             };
@@ -3303,15 +3565,14 @@ const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
 
         console.log(
             `[Autopilot] ${job.id} v${variantIdx} clip ${clipIdx} QC `
-            + `(take ${qcAttempt + 1}/${1 + maxQcRetries}): pass=${qc.pass} score=${qc.score} `
-            + `issues=[${qc.issues.join(',')}] ${qc.summary}`
+            + `(take ${qcAttempt + 1}/${1 + maxQcRetries}${take.extended ? ', extend' : ''}): `
+            + `pass=${qc.pass} score=${qc.score} issues=[${qc.issues.join(',')}] ${qc.summary}`
         );
 
         if (qc.pass || !qc.checked) break;
         if (qcAttempt === 0) initialFailedIssues = [...qc.issues];
         if (qcAttempt >= maxQcRetries) break;
 
-        // Build targeted corrections for the single-clip retry.
         const serious = isSeriousMood(workingSegment.sceneMood, job.spec.toneMode);
         qcFeedback = buildQcRetryGuidance({
             issues: qc.issues,
@@ -3343,6 +3604,7 @@ const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
         gcsUri: winner.gcsUri,
         usedVeo: anyUsedVeo,
         veoReserved: anyVeoReserved,
+        extended: Boolean(winner.extended),
         qc: compactClipQcRecord({
             qc: winner.qc,
             retries: retriesUsed,
@@ -3593,6 +3855,13 @@ const renderAvatarCandidates = async (job, count = 1) => {
         });
         if (!gcsUri) throw new Error('Failed to store the avatar candidate');
         out.push({ gcsUri });
+        recordGenerationLog({
+            userEmail: job.ownerEmail,
+            type: 'image',
+            model: AVATAR_IMAGE_MODEL,
+            status: 'success',
+            meta: { source: 'autopilot', jobId: job.id, aspectRatio: ratio },
+        }).catch(() => {});
     }
     return out;
 };
@@ -3683,6 +3952,29 @@ const tickJob = async (jobId, presetAction = null) => {
             return { action: action.type, job: updated };
         }
 
+        if (action.type === ACTION.GENERATE_MOOD_FRAME) {
+            let moodUri = '';
+            try {
+                moodUri = (await generateMoodStartFrame(job, action.moodKey)) || '';
+                console.log(`[Autopilot] ${job.id} mood start frame (${action.moodKey}) → ${moodUri || 'none'}`);
+                if (moodUri) {
+                    recordGenerationLog({
+                        userEmail: job.ownerEmail,
+                        type: 'image',
+                        model: AVATAR_IMAGE_MODEL,
+                        status: 'success',
+                        meta: { source: 'autopilot-mood', jobId: job.id, moodKey: action.moodKey },
+                    }).catch(() => {});
+                }
+            } catch (moodErr) {
+                // Fail-open: never block clips if mood start-frame generation fails;
+                // record '' so workers immediately proceed with the approved avatar.
+                console.warn(`[Autopilot] ${job.id} mood start frame (${action.moodKey}) skipped:`, moodErr.message);
+            }
+            const updated = await finish((cur) => applyMoodFrame(cur, action.moodKey, moodUri));
+            return { action: action.type, job: updated };
+        }
+
         if (action.type === ACTION.FINALISE) {
             const updated = await finish((cur) => finalise(cur));
             if (updated) console.log(`[Autopilot] ${updated.id} → ${updated.status}`);
@@ -3704,11 +3996,18 @@ const tickJob = async (jobId, presetAction = null) => {
                     // A fatal result already carries the failed job (clip ceiling).
                     return r.fatal ? r.job : failVariant(cur, idx, r.error);
                 });
+                recordGenerationLog({
+                    userEmail: job.ownerEmail,
+                    type: 'script',
+                    model: GEMINI_SCRIPT_MODEL,
+                    status: scriptError ? 'failed' : 'success',
+                    meta: { source: 'autopilot', jobId: job.id, variantIdx: idx, shots: segments.length },
+                }).catch(() => {});
                 return { action: action.type, job: updated, error: scriptError };
             }
 
             if (action.type === ACTION.GENERATE_CLIP) {
-                const { gcsUri, usedVeo, veoReserved, qc, updatedDialogue } = await produceAutopilotClip(
+                const { gcsUri, usedVeo, veoReserved, extended, qc, updatedDialogue } = await produceAutopilotClip(
                     job,
                     idx,
                     action.clipIdx
@@ -3721,12 +4020,41 @@ const tickJob = async (jobId, presetAction = null) => {
                         updatedDialogue,
                     })
                 );
+                recordGenerationLog({
+                    userEmail: job.ownerEmail,
+                    type: 'video',
+                    model: usedVeo ? VIDEO_MODEL_LAST_RESORT : VIDEO_MODEL_DEFAULT,
+                    status: 'success',
+                    meta: {
+                        source: 'autopilot',
+                        jobId: job.id,
+                        variantIdx: idx,
+                        clipIdx: action.clipIdx,
+                        extended: Boolean(extended),
+                        qcPass: qc ? Boolean(qc.pass) : null,
+                        qcRetries: qc ? Number(qc.retries || 0) : 0,
+                    },
+                }).catch(() => {});
                 return { action: action.type, job: updated };
             }
 
             if (action.type === ACTION.COMPOSE) {
                 const finalUri = await deliverAutopilotVariant(job, idx);
                 const updated = await finish((cur) => applyCompose(cur, idx, finalUri));
+                recordGenerationLog({
+                    userEmail: job.ownerEmail,
+                    type: 'export',
+                    model: 'ffmpeg-compose',
+                    status: 'success',
+                    meta: {
+                        source: 'autopilot',
+                        jobId: job.id,
+                        variantIdx: idx,
+                        aspectRatio: job.spec.targetRatio,
+                        layoutType: job.spec.layoutType,
+                        seamlessContinuity: Boolean(job.spec.seamlessContinuity),
+                    },
+                }).catch(() => {});
                 return { action: action.type, job: updated };
             }
         } catch (err) {
@@ -3734,6 +4062,15 @@ const tickJob = async (jobId, presetAction = null) => {
             // failAction ignores a failure for work that is no longer this worker's
             // to report — another worker may already have succeeded at it.
             const updated = await finish((cur) => failAction(cur, action, owner, err.message));
+            recordGenerationLog({
+                userEmail: job.ownerEmail,
+                type: action.type === ACTION.GENERATE_SCRIPT ? 'script'
+                    : action.type === ACTION.COMPOSE ? 'export' : 'video',
+                model: action.type === ACTION.GENERATE_SCRIPT ? GEMINI_SCRIPT_MODEL
+                    : action.type === ACTION.COMPOSE ? 'ffmpeg-compose' : VIDEO_MODEL_DEFAULT,
+                status: 'failed',
+                meta: { source: 'autopilot', jobId: job.id, variantIdx: idx, error: String(err.message || '').slice(0, 200) },
+            }).catch(() => {});
             return { action: action.type, job: updated, error: err.message };
         }
 
@@ -3830,7 +4167,7 @@ const driveJob = async (jobId) => {
             const clipsFull = totalOf(activeClipWork) >= AUTOPILOT_CONCURRENCY;
             const composeFull = totalOf(activeComposeWork) >= AUTOPILOT_COMPOSE_CONCURRENCY;
             const skipTypes = new Set([
-                ...(clipsFull ? [ACTION.GENERATE_SCRIPT, ACTION.GENERATE_CLIP] : []),
+                ...(clipsFull ? [ACTION.GENERATE_SCRIPT, ACTION.GENERATE_MOOD_FRAME, ACTION.GENERATE_CLIP] : []),
                 ...(composeFull ? [ACTION.COMPOSE] : []),
             ]);
             const action = nextAction(job, { exclude, skipTypes });
@@ -3930,6 +4267,8 @@ apiRouter.post('/autopilot/jobs', autopilotOnly, async (req, res) => {
         maxBatch: AUTOPILOT_MAX_BATCH,
         maxClipsPerJob: AUTOPILOT_MAX_CLIPS_PER_JOB,
         ownBucket: GCS_BUCKET_NAME,
+        defaultSeamlessContinuity: AUTOPILOT_CONTINUITY_ENABLED,
+        defaultMoodStartFrame: AUTOPILOT_MOOD_STARTFRAME_ENABLED,
     });
     if (!check.ok) return res.status(check.status).json({ error: check.error });
 
@@ -4311,6 +4650,8 @@ apiRouter.get('/autopilot/config', autopilotOnly, (req, res) => {
         veoSafetyNet: Boolean(VIDEO_MODEL_LAST_RESORT),
         qcEnabled: AUTOPILOT_QC_ENABLED,
         qcMaxRetries: AUTOPILOT_QC_MAX_RETRIES,
+        continuityDefault: AUTOPILOT_CONTINUITY_ENABLED,
+        moodStartFrameDefault: AUTOPILOT_MOOD_STARTFRAME_ENABLED,
         toneModes: TONE_MODES,
         models: {
             script: GEMINI_SCRIPT_MODEL,

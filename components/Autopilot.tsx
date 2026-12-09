@@ -478,6 +478,8 @@ const Autopilot: React.FC = () => {
   const [subtitles, setSubtitles] = useState(false);
   const [removeBackground, setRemoveBackground] = useState(false);
   const [searchGrounding, setSearchGrounding] = useState(false);
+  const [seamlessContinuity, setSeamlessContinuity] = useState(true);
+  const [moodStartFrame, setMoodStartFrame] = useState(true);
   const [variantCount, setVariantCount] = useState(3);
   // One or more recordings. Each row may override the game it shows; blank fields
   // fall back to the brief above, so the common case — several recordings of the
@@ -539,6 +541,8 @@ const Autopilot: React.FC = () => {
       setConfig(cfg);
       setConfigChecked(true);
       if (!cfg) { setRestoring(false); return; }
+      if (cfg.continuityDefault !== undefined) setSeamlessContinuity(Boolean(cfg.continuityDefault));
+      if (cfg.moodStartFrameDefault !== undefined) setMoodStartFrame(Boolean(cfg.moodStartFrameDefault));
 
       // Reopen whatever this browser was last looking at, then fall back to the
       // newest batch that is still running so an interrupted run is never lost.
@@ -689,6 +693,8 @@ const Autopilot: React.FC = () => {
         subtitles,
         removeBackground: removeBackground && cutoutAvailable,
         searchGrounding: searchGrounding && groundingAvailable,
+        seamlessContinuity,
+        moodStartFrame,
         variantCount,
         // One recording is sent exactly as before, so single-recording batches
         // are unchanged end to end.
@@ -709,7 +715,7 @@ const Autopilot: React.FC = () => {
     needsGameplay, recordings, refFile, ownFile, brief, gamingDevice, dialoguePacing, toneMode,
     targetRatio, layoutType,
     pipPlacement, stackedPlacement, subtitles, removeBackground, cutoutAvailable,
-    searchGrounding, groundingAvailable,
+    searchGrounding, groundingAvailable, seamlessContinuity, moodStartFrame,
     variantCount, refreshJobs,
   ]);
 
@@ -961,6 +967,28 @@ const Autopilot: React.FC = () => {
                     {cutoutAvailable
                       ? 'The streamer sits directly on your gameplay with no webcam frame. Avoid green clothing — anything green gets cut away.'
                       : 'Only available with the picture-in-picture layout.'}
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2 text-sm text-gray-300">
+                <input type="checkbox" checked={seamlessContinuity}
+                       onChange={(e) => setSeamlessContinuity(e.target.checked)}
+                       className="w-4 h-4 accent-google-blue mt-0.5" />
+                <span>
+                  Seamless shot continuity (Omni 1.2 Extend)
+                  <span className="block text-[11px] text-gray-500">
+                    Chains multi-shot clips sequentially so pose, phone grip and voice flow with zero jump cuts. Uncheck for faster parallel rendering.
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2 text-sm text-gray-300">
+                <input type="checkbox" checked={moodStartFrame}
+                       onChange={(e) => setMoodStartFrame(e.target.checked)}
+                       className="w-4 h-4 accent-google-blue mt-0.5" />
+                <span>
+                  Auto emotion-matched start frame
+                  <span className="block text-[11px] text-gray-500">
+                    For dramatic or urgent footage, derives a concerned same-person opening frame (Nano Banana 3) so clips never start with a smile.
                   </span>
                 </span>
               </label>

@@ -31,6 +31,8 @@ export interface AutopilotConfig {
   veoSafetyNet: boolean;
   qcEnabled?: boolean;
   qcMaxRetries?: number;
+  continuityDefault?: boolean;
+  moodStartFrameDefault?: boolean;
   toneModes?: ToneMode[];
   models?: {
     script: string;
@@ -98,6 +100,8 @@ export interface AutopilotJobView {
   layoutType: string | null;
   targetRatio: string | null;
   toneMode?: ToneMode;
+  seamlessContinuity?: boolean;
+  moodStartFrame?: boolean;
   awaitingApproval: boolean;
   /** Total videos in the batch: variants per recording × recordings. */
   variantCount: number;
@@ -114,6 +118,7 @@ export interface AutopilotJobView {
     regenCount: number;
     approvedIdx: number[];
     candidateCount: number;
+    moodFrameReady?: boolean;
   };
   variants: AutopilotVariantView[];
   avatarCandidateUrls?: (string | null)[];
@@ -151,6 +156,10 @@ export interface AutopilotSubmitSpec {
   removeBackground?: boolean;
   /** Look the game up with Google Search; needs gameUrl to be set. */
   searchGrounding?: boolean;
+  /** Chain multi-shot clips sequentially with Omni 1.2 Extend (zero jump cuts). */
+  seamlessContinuity?: boolean;
+  /** Derive a concerned/serious same-person start frame for tragic/urgent shots. */
+  moodStartFrame?: boolean;
   /** Variants per recording. */
   variantCount: number;
   /** Single-recording form, unchanged. */

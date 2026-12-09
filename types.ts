@@ -67,7 +67,7 @@ export interface AvatarConfig {
   referenceImage?: string; // Base64 string — never persisted
   /** gs:// URI of the reference image, so it survives a project restore. */
   referenceImageGcsUri?: string;
-  model: 'gemini-nano-banana-2.1' | 'gemini-3.1-flash-image' | 'gemini-3-pro-image';
+  model: 'gemini-nano-banana-3' | 'gemini-nano-banana-2.1' | 'gemini-3.1-flash-image' | 'gemini-3-pro-image';
   gamingDevice?: string;
 }
 

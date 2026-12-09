@@ -96,7 +96,7 @@ const AvatarGenerator: React.FC<AvatarGeneratorProps> = ({
     appearance: '',
     setting: '',
     aspectRatio: '16:9',
-    model: 'gemini-nano-banana-2.1'  // Vertex AI global endpoint GA image model
+    model: 'gemini-nano-banana-3'  // Vertex AI global endpoint GA image model
   });
 
   // Use external state if provided, else local
@@ -192,7 +192,7 @@ const AvatarGenerator: React.FC<AvatarGeneratorProps> = ({
     if (generatedImage) {
       const link = document.createElement('a');
       link.href = generatedImage;
-      link.download = 'streamer-avatar.png';
+      link.download = generatedImage.startsWith('data:image/jpeg') ? 'streamer-avatar.jpg' : 'streamer-avatar.png';
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);

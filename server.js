@@ -773,7 +773,7 @@ const getVeoClient = () => {
     });
 };
 
-// Global client — required for Gemini 4, Nano Banana 2.1, and Interactions API models
+// Global client — required for Gemini 4, Nano Banana 3, and Interactions API models
 const getVertexAIGlobalClient = () => {
     if (!GCP_PROJECT_ID) {
         throw new Error('GCP_PROJECT_ID / GOOGLE_CLOUD_PROJECT environment variable is not set.');
@@ -811,10 +811,11 @@ const getVertexAIGlobalClient = () => {
 const GEMINI_SCRIPT_MODEL = process.env.SCRIPT_MODEL || 'gemini-4-hydrogen';
 
 // Avatar image generation model (global endpoint).
-// Default: Nano Banana 2.1 (GA 2026-10-06). Rejects temperature/topP/topK/seed
-// and defaults to includeThoughts: true, so avatarModelConfig disables thoughts
-// and extractGeneratedImagePart skips any thought frames.
-const AVATAR_IMAGE_MODEL = process.env.AVATAR_MODEL || 'gemini-nano-banana-2.1';
+// Default: Nano Banana 3 (GA 2026-12-08) — ~2.5x faster than 2.1 at the same
+// 1K price, higher prompt/identity adherence, defaults to image/jpeg output.
+// Uses thinkingConfig.thinkingLevel='MEDIUM' + includeThoughts=false (unset
+// API default is HIGH) and rejects temperature/topP/topK/seed.
+const AVATAR_IMAGE_MODEL = process.env.AVATAR_MODEL || 'gemini-nano-banana-3';
 
 // Video generation model (Interactions API on global endpoint).
 // Default: Gemini Omni 1.2 Flash (GA 2026-11-05, Standard PayGo, 3–15s single
@@ -832,7 +833,26 @@ const isGemini4Model = (modelId) => /^gemini-4(?:\.|-)/i.test(String(modelId || 
 const scriptThinkingConfig = (modelId, level = 'MEDIUM') => (
     isGemini4Model(modelId) ? { thinkingConfig: { thinkingLevel: level } } : {}
 );
+const isNanoBanana3 = (modelId) => /nano-banana-3/i.test(String(modelId || ''));
 const isNanoBanana21 = (modelId) => /nano-banana-2\.1/i.test(String(modelId || ''));
+const imageMimeFromUri = (uri) => {
+    const lower = String(uri || '').toLowerCase().split('?')[0];
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    return 'image/png';
+};
+const detectImageMimeFromBase64 = (b64) => {
+    const head = String(b64 || '').slice(0, 16);
+    if (head.startsWith('/9j/')) return 'image/jpeg';
+    if (head.startsWith('UklGR')) return 'image/webp';
+    return 'image/png';
+};
+const parseDataUrlImage = (input) => {
+    const s = String(input || '');
+    const m = /^data:([^;]+);base64,(.*)$/s.exec(s);
+    if (m) return { mimeType: m[1] || detectImageMimeFromBase64(m[2]), base64: m[2] };
+    return { mimeType: detectImageMimeFromBase64(s), base64: s };
+};
 const maxDurationForVideoModel = (modelId) => {
     const id = String(modelId || '').toLowerCase();
     if (id.startsWith('veo-')) return 8;
@@ -1218,7 +1238,11 @@ const avatarModelConfig = ({ modelId, aspectRatio, attempt = 1 }) => {
         },
         safetySettings: SAFETY_SETTINGS_BLOCK_NONE,
     };
-    if (isNanoBanana21(modelId)) {
+    if (isNanoBanana3(modelId)) {
+        // Nano Banana 3 defaults to HIGH thinking if unset (slower) and rejects
+        // temperature/topP/topK/seed. MEDIUM is the recommended production default.
+        cfg.thinkingConfig = { thinkingLevel: 'MEDIUM', includeThoughts: false };
+    } else if (isNanoBanana21(modelId)) {
         // Nano Banana 2.1 rejects temperature/topP/topK/seed and defaults to
         // includeThoughts: true, which can emit draft thought images ahead of
         // the final render.
@@ -1467,7 +1491,7 @@ const startOmniInteraction = async ({ modelId, prompt, frameUri, ratio, secs, re
         background: true,
         input: [
             { type: 'text', text: prompt },
-            { type: 'image', uri: frameUri, mime_type: 'image/png' },
+            { type: 'image', uri: frameUri, mime_type: imageMimeFromUri(frameUri) },
         ],
         response_format: [{
             type: 'video',
@@ -1494,12 +1518,12 @@ const startOmniInteraction = async ({ modelId, prompt, frameUri, ratio, secs, re
 };
 
 /** Start a Veo long-running video generation. Returns the operation name. */
-const startVeoOperation = async ({ modelId, prompt, imageBase64, ratio, durationSeconds }) => {
+const startVeoOperation = async ({ modelId, prompt, imageBase64, imageMimeType = 'image/png', ratio, durationSeconds }) => {
     const ai = getVeoClient();  // Veo is only available in us-central1
     const operation = await ai.models.generateVideos({
         model: modelId,
         prompt,
-        image: { imageBytes: imageBase64, mimeType: 'image/png' },
+        image: { imageBytes: imageBase64, mimeType: imageMimeType },
         config: {
             numberOfVideos: 1,
             resolution: '720p',
@@ -1621,6 +1645,7 @@ const beginVideoJob = async (ctx) => {
             modelId: VIDEO_MODEL_LAST_RESORT,
             prompt,
             imageBase64,
+            imageMimeType: ctx.imageMimeType || (frameUri ? imageMimeFromUri(frameUri) : 'image/png'),
             ratio,
             durationSeconds: snapVeoDuration(effectiveSecs),
         });
@@ -1645,10 +1670,12 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
 
     const modelId = model || VIDEO_MODEL_DEFAULT;
     const ratio = aspectRatio === '9:16' ? '9:16' : '16:9';
-    // Callers may send either raw base64 or a full data: URL. Strip the prefix
-    // once here: Veo rejects a data URL with "Invalid base64 encoded bytes", and
-    // both paths (plus the Veo safety net) need the same normalised value.
-    const rawImageBase64 = imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64;
+    // Callers may send either raw base64 or a full data: URL (JPEG or PNG).
+    // Preserve the actual MIME type (Nano Banana 3 defaults to image/jpeg) and
+    // strip the data URL prefix once here so Veo and GCS receive clean bytes.
+    const parsedImage = parseDataUrlImage(imageBase64);
+    const rawImageBase64 = parsedImage.base64;
+    const imageMimeType = parsedImage.mimeType;
 
     try {
         // ── Gemini Omni via the Interactions API ────────────────────────────
@@ -1664,7 +1691,7 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
             // frame first. It doubles as a record of what each clip was seeded from.
             const frameUri = await uploadImageToBucket({
                 base64: rawImageBase64,
-                mimeType: 'image/png',
+                mimeType: imageMimeType,
                 label: 'startframe',
                 prefix: 'frames',
             });
@@ -1681,7 +1708,7 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
                 const result = await beginVideoJob({
                     primaryModel: modelId,
                     prompt, frameUri, ratio, secs, wantedResolution,
-                    durationSeconds: secs, rawImageBase64,
+                    durationSeconds: secs, rawImageBase64, imageMimeType,
                     blockRetries: 0,
                 });
                 if (result.fallback) console.log(`[Omni] started via fallback → ${result.model}`);
@@ -1703,6 +1730,7 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
             modelId,
             prompt,
             imageBase64: rawImageBase64,
+            imageMimeType,
             ratio,
             durationSeconds: snapVeoDuration(durationSeconds),
         });
@@ -1775,6 +1803,7 @@ apiRouter.get('/gemini/video-operation', async (req, res) => {
                                     modelId: VIDEO_MODEL_LAST_RESORT,
                                     prompt: job.prompt,
                                     imageBase64,
+                                    imageMimeType: imageMimeFromUri(job.frameUri),
                                     ratio: job.ratio,
                                     durationSeconds: snapVeoDuration(jobSecs),
                                 });
@@ -2574,7 +2603,7 @@ const generateAvatarImage = async ({
         }
         const parts = [{ text: fullPrompt }];
         if (referenceBase64) {
-            parts.push({ inlineData: { mimeType: 'image/png', data: referenceBase64 } });
+            parts.push({ inlineData: { mimeType: imageMimeFromUri(referenceGcsUri), data: referenceBase64 } });
         }
 
         const response = await ai.models.generateContent({
@@ -2991,6 +3020,7 @@ const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
             modelId: VIDEO_MODEL_LAST_RESORT,
             prompt: rescuePrompt,
             imageBase64,
+            imageMimeType: imageMimeFromUri(frameUri),
             ratio,
             durationSeconds: snapVeoDuration(secs),
         });
@@ -3231,7 +3261,7 @@ const renderAvatarCandidates = async (job, count = 1) => {
     const ratio = avatarRatioFor(job.spec);
     const out = [];
     for (let i = 0; i < count; i += 1) {
-        const { imageData } = await generateAvatarImage({
+        const { imageData, mimeType } = await generateAvatarImage({
             prompt: job.spec.avatarPrompt,
             aspectRatio: ratio,
             referenceGcsUri: job.spec.avatarRefGcsUri,
@@ -3240,7 +3270,7 @@ const renderAvatarCandidates = async (job, count = 1) => {
         });
         const gcsUri = await uploadImageToBucket({
             base64: imageData,
-            mimeType: 'image/png',
+            mimeType: mimeType || 'image/png',
             label: 'autopilot-avatar',
             prefix: `autopilot/${job.id}`,
         });

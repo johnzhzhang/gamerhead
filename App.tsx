@@ -76,7 +76,7 @@ const GameHeads: React.FC<{
       appearance: '',
       setting: '',
       aspectRatio: '16:9',
-      model: 'gemini-nano-banana-2.1'  // Vertex AI global endpoint GA image model
+      model: 'gemini-nano-banana-3'  // Vertex AI global endpoint GA image model
   });
   
   const [generatedAvatarImage, setGeneratedAvatarImage] = useState<string | null>(null);
@@ -565,7 +565,7 @@ const GameHeads: React.FC<{
             
             <div className="flex items-center gap-4">
                 <span className="text-[10px] font-bold text-google-green bg-green-900/20 px-3 py-1.5 rounded-full border border-green-800 flex items-center gap-1">
-                    ⚡ Powered by Gemini 4, Nano Banana 2.1 &amp; Omni 1.2
+                    ⚡ Powered by Gemini 4, Nano Banana 3 &amp; Omni 1.2
                 </span>
                 {currentUser && onSignOut && (
                     <div className="flex items-center gap-2">

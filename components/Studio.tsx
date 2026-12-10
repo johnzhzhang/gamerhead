@@ -8,7 +8,7 @@ import {
 } from '../types';
 import {
   generateVeoClip, stitchClipsServer, burnSubtitlesServer, saveExportToGcs,
-  fetchAppConfig, generateMoodStartFrame,
+  fetchAppConfig, generateMoodStartFrame, uploadStudioGameplay, composeMixServer,
 } from '../services/gemini';
 import { compositePipVideo } from '../utils/videoUtils';
 import { logEvent } from '../services/logging';
@@ -190,7 +190,9 @@ const Studio: React.FC<StudioProps> = ({
   const [maxClipSeconds, setMaxClipSeconds] = useState(10);
   const [generatingStatus, setGeneratingStatus] = useState<Record<number, string>>({});
   const [expandedQcShots, setExpandedQcShots] = useState<Record<number, boolean>>({});
+  const [isBrowserFallbackExport, setIsBrowserFallbackExport] = useState(false);
   const moodFrameCacheRef = useRef<{ key: string; imageData: string } | null>(null);
+  const uploadedGameplayRef = useRef<{ key: string; gcsUri: string } | null>(null);
 
   useEffect(() => {
       fetchAppConfig().then((cfg) => {
@@ -589,19 +591,39 @@ const Studio: React.FC<StudioProps> = ({
   const handleDownloadStreamerOnly = async (deliver: DeliverMode = 'download') => {
     if (finalBlobs.length === 0) return;
     setIsProcessingExport(true);
+    setIsBrowserFallbackExport(false);
     setDeliverMode(deliver);
-    setExportProgress("Stitching clips together...");
+    setError(null);
+    setExportProgress("Stitching clips on server...");
     
     try {
         const subtitleSrt = burnSubtitles ? buildFallbackSrt(segments) : undefined;
-        // saveToGcs: the server already holds the finished file, so it uploads
-        // directly instead of making the browser send it back up.
-        const { blob: stitchedBlob, gcsUri } = await stitchClipsServer(
-            finalBlobs,
-            setExportProgress,
-            subtitleSrt,
-            true,
-        );
+        const clipGcsUris = segments.map(s => s.videoGcsUri).filter((u): u is string => Boolean(u && u.startsWith('gs://')));
+        const canComposeFromGcs = clipGcsUris.length === segments.length && clipGcsUris.length > 0;
+
+        let stitchedBlob: Blob;
+        let gcsUri: string | undefined;
+
+        if (canComposeFromGcs) {
+            const res = await composeMixServer({
+                clipGcsUris,
+                layoutType: 'streamer-only',
+                targetRatio: targetAspectRatio,
+                subtitleSrt,
+                onProgress: setExportProgress,
+            });
+            stitchedBlob = res.blob;
+            gcsUri = res.gcsUri;
+        } else {
+            const res = await stitchClipsServer(
+                finalBlobs,
+                setExportProgress,
+                subtitleSrt,
+                true,
+            );
+            stitchedBlob = res.blob;
+            gcsUri = res.gcsUri;
+        }
         const ext = stitchedBlob.type.includes('mp4') ? 'mp4' : 'webm';
 
         const suffix = burnSubtitles ? '_Subtitled' : '';
@@ -627,12 +649,13 @@ const Studio: React.FC<StudioProps> = ({
             ...subtitleLogMeta(),
         });
 
-    } catch (e) {
+    } catch (e: any) {
         console.error("Export failed", e);
-        setError("Failed to export streamer video.");
+        setError(e?.message || "Failed to export streamer video.");
         logEvent('export', 'stitch-only', 'failed', { error: String(e), ...subtitleLogMeta() });
     } finally {
         setIsProcessingExport(false);
+        setIsBrowserFallbackExport(false);
         setExportProgress(null);
     }
   };
@@ -652,58 +675,104 @@ const Studio: React.FC<StudioProps> = ({
       }
 
       setIsProcessingExport(true);
+      setIsBrowserFallbackExport(false);
       setDeliverMode(deliver);
-      setExportProgress("Preparing streamer track & composite in parallel...");
+      setError(null);
 
       const wantsSubtitles = burnSubtitles;
-      const stitchStreamerPromise = stitchClipsServer(finalBlobs);
+      const subtitleSrt = wantsSubtitles ? buildFallbackSrt(segments) : '';
+      const clipGcsUris = segments.map(s => s.videoGcsUri).filter((u): u is string => Boolean(u && u.startsWith('gs://')));
+      const canUseServerCompose = clipGcsUris.length === segments.length && clipGcsUris.length > 0;
 
       try {
-          const { blob: stitchedStreamerBlob } = await stitchStreamerPromise;
-          const stitchedStreamerUrl = URL.createObjectURL(stitchedStreamerBlob);
-
-          setExportProgress("Compositing streamer over gameplay (keep this tab active)...");
-          const compositeBlob = await compositePipVideo(
-              gameplayFile,
-              stitchedStreamerUrl,
-              audioVolumes,
-              layoutType,
-              targetAspectRatio,
-              pipPlacement,
-              stackedPlacement,
-              undefined,
-              // The avatar was generated on a green screen, so the composite has to
-              // key it out — otherwise the export shows the green field.
-              Boolean(avatarConfig.removeBackground) && layoutType === 'classic-pip',
-          );
-          URL.revokeObjectURL(stitchedStreamerUrl);
-
-          let finalBlob = compositeBlob;
+          let finalBlob: Blob | null = null;
           let gcsUri: string | undefined;
           let saveError: string | undefined;
+          let usedServerCompose = false;
 
-          if (wantsSubtitles) {
-              const srt = buildFallbackSrt(segments);
-              if (srt.trim()) {
-                  // The subtitle pass runs server-side, so it can persist the
-                  // result in the same round trip.
-                  const burned = await burnSubtitlesServer(compositeBlob, srt, setExportProgress, true, {
+          // Primary path: Server-side FFmpeg compose (exact parity with Autopilot).
+          // Avoids Chrome's AudioContext.resume() user-gesture deadlock, 1x real-time
+          // tab-throttling hangs, and Cloud Run's 32 MiB MediaRecorder upload limit.
+          if (canUseServerCompose) {
+              try {
+                  const fileKey = `${gameplayFile.name}:${gameplayFile.size}:${gameplayFile.lastModified}`;
+                  let gameplayGcsUri = uploadedGameplayRef.current?.key === fileKey
+                      ? uploadedGameplayRef.current.gcsUri
+                      : null;
+
+                  if (!gameplayGcsUri) {
+                      setExportProgress('Uploading gameplay for server mix (0%)...');
+                      gameplayGcsUri = await uploadStudioGameplay(gameplayFile, (frac) => {
+                          setExportProgress(`Uploading gameplay for server mix (${Math.round(frac * 100)}%)...`);
+                      });
+                      uploadedGameplayRef.current = { key: fileKey, gcsUri: gameplayGcsUri };
+                  }
+
+                  const serverMix = await composeMixServer({
+                      clipGcsUris,
+                      gameplayGcsUri,
+                      layoutType,
+                      targetRatio: targetAspectRatio,
+                      pipPlacement,
+                      stackedPlacement,
+                      volumes: audioVolumes,
+                      removeBackground: Boolean(avatarConfig.removeBackground) && layoutType === 'classic-pip',
+                      subtitleSrt,
+                      onProgress: setExportProgress,
+                  });
+                  finalBlob = serverMix.blob;
+                  gcsUri = serverMix.gcsUri;
+                  usedServerCompose = true;
+              } catch (serverErr: any) {
+                  const msg = String(serverErr?.message || '');
+                  // Surface real FFmpeg/validation failures (e.g. missing green screen);
+                  // only fall back to browser canvas if GCS upload/bucket is unavailable.
+                  const isStorageUnavailable = /No GCS bucket|network\/CORS|upload URL/i.test(msg);
+                  if (!isStorageUnavailable) {
+                      throw serverErr;
+                  }
+                  console.warn('[Studio] Server-side mix unavailable, falling back to browser compositor:', msg);
+              }
+          }
+
+          // Fallback path (local dev without GCS bucket): browser Canvas compositor
+          if (!usedServerCompose || !finalBlob) {
+              setIsBrowserFallbackExport(true);
+              setExportProgress("Stitching streamer clips...");
+              const { blob: stitchedStreamerBlob } = await stitchClipsServer(finalBlobs, setExportProgress);
+              const stitchedStreamerUrl = URL.createObjectURL(stitchedStreamerBlob);
+
+              setExportProgress("Compositing in browser (keep this tab active)...");
+              const compositeBlob = await compositePipVideo(
+                  gameplayFile,
+                  stitchedStreamerUrl,
+                  audioVolumes,
+                  layoutType,
+                  targetAspectRatio,
+                  pipPlacement,
+                  stackedPlacement,
+                  setExportProgress,
+                  Boolean(avatarConfig.removeBackground) && layoutType === 'classic-pip',
+              );
+              URL.revokeObjectURL(stitchedStreamerUrl);
+
+              finalBlob = compositeBlob;
+
+              if (wantsSubtitles && subtitleSrt.trim()) {
+                  const burned = await burnSubtitlesServer(compositeBlob, subtitleSrt, setExportProgress, true, {
                       layoutType, targetRatio: targetAspectRatio, pipPlacement, stackedPlacement,
                   });
                   finalBlob = burned.blob;
                   gcsUri = burned.gcsUri;
               }
-          }
 
-          if (!gcsUri) {
-              // Pure browser-side composite: the server has never seen this
-              // render, so upload it explicitly. Best-effort — a storage failure
-              // must not cost the user the render they just waited for.
-              try {
-                  gcsUri = await saveExportToGcs(finalBlob, 'mix', setExportProgress);
-              } catch (uploadErr) {
-                  console.error('Saving export to GCS failed', uploadErr);
-                  saveError = 'Could not be saved to cloud storage — download only.';
+              if (!gcsUri) {
+                  try {
+                      gcsUri = await saveExportToGcs(finalBlob, 'mix', setExportProgress);
+                  } catch (uploadErr) {
+                      console.error('Saving export to GCS failed', uploadErr);
+                      saveError = 'Could not be saved to cloud storage — download only.';
+                  }
               }
           }
 
@@ -717,16 +786,18 @@ const Studio: React.FC<StudioProps> = ({
           logEvent('export', 'composite', 'success', {
               aspectRatio: targetAspectRatio,
               layout: layoutType,
+              engine: usedServerCompose ? 'server-ffmpeg' : 'browser-canvas',
               gcsUri,
               ...subtitleLogMeta(),
           });
 
-      } catch (e) {
+      } catch (e: any) {
           console.error("Full export failed", e);
-          setError("Failed to create final composite video.");
+          setError(e?.message || "Failed to create final composite video.");
           logEvent('export', 'composite', 'failed', { error: String(e), ...subtitleLogMeta() });
       } finally {
           setIsProcessingExport(false);
+          setIsBrowserFallbackExport(false);
           setExportProgress(null);
       }
   };
@@ -1407,15 +1478,27 @@ const Studio: React.FC<StudioProps> = ({
                 </div>
               </div>
               
+              {error && !isProcessingExport && (
+                  <div className="mt-5 w-full max-w-3xl p-4 bg-red-900/40 border border-red-700/60 text-red-200 rounded-xl text-sm">
+                      {error}
+                  </div>
+              )}
+
               {isProcessingExport && (
                   <div className="mt-6 flex flex-col items-center gap-3">
                       <div className="text-white font-medium bg-black/50 px-6 py-2 rounded-full backdrop-blur-md border border-white/20 animate-pulse">
                           {exportProgress || "Processing video..."}
                       </div>
-                      <p className="text-xs text-google-yellow font-bold animate-bounce">
-                          ⚠️ IMPORTANT: Keep this tab active and visible until
-                          {deliverMode === 'preview' ? ' the preview appears' : ' the download starts'} to prevent glitches.
-                      </p>
+                      {isBrowserFallbackExport ? (
+                          <p className="text-xs text-google-yellow font-bold animate-bounce">
+                              ⚠️ IMPORTANT: Keep this tab active and visible until
+                              {deliverMode === 'preview' ? ' the preview appears' : ' the download starts'} to prevent glitches.
+                          </p>
+                      ) : (
+                          <p className="text-xs text-gray-400">
+                              Server-side FFmpeg rendering — same pipeline as Autopilot (safe to switch tabs).
+                          </p>
+                      )}
                   </div>
               )}
 

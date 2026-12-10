@@ -11,6 +11,7 @@ import {
     hydrateVideoJobContext,
     decideStudioQcOutcome,
     finalizeFromPriorCandidates,
+    validateStudioComposeRequest,
 } from '../lib/studio.js';
 import { planShotDurations, buildShotPlan } from '../lib/autopilot.js';
 
@@ -252,4 +253,59 @@ test('decideStudioQcOutcome passes, triggers retry with cutoff trim, and repairs
     assert.equal(rescued.videoUri, 'gs://b/videos/cut.mp4');
     assert.equal(rescued.qc.pass, false);
     assert.equal(finalizeFromPriorCandidates(baseJob), null);
+});
+
+test('validateStudioComposeRequest validates own-bucket URIs, layouts, and volumes', () => {
+    // Missing bucket → 503
+    assert.equal(
+        validateStudioComposeRequest({ clipGcsUris: ['gs://b/v1.mp4'] }, { ownBucket: '' }).status,
+        503,
+    );
+
+    // Valid PiP mix with cutout + subtitles
+    const okMix = validateStudioComposeRequest({
+        clipGcsUris: ['gs://my-bucket/videos/c1.mp4', 'gs://my-bucket/videos/c2.mp4'],
+        gameplayGcsUri: 'gs://my-bucket/studio/uploads/1/gameplay.mp4',
+        layoutType: 'classic-pip',
+        targetRatio: '9:16',
+        pipPlacement: 'bottom-right',
+        volumes: { streamer: 1.5, gameplay: 0.25 },
+        removeBackground: true,
+        subtitleSrt: '1\n00:00:00,000 --> 00:00:05,000\nHello',
+    }, { ownBucket: 'my-bucket' });
+    assert.equal(okMix.ok, true);
+    assert.equal(okMix.spec.removeBackground, true);
+    assert.equal(okMix.spec.volumes.streamer, 1.5);
+    assert.equal(okMix.spec.volumes.gameplay, 0.25);
+
+    // Foreign clip bucket blocked (SSRF / cross-bucket guard)
+    const badClip = validateStudioComposeRequest({
+        clipGcsUris: ['gs://evil-bucket/videos/c1.mp4'],
+        gameplayGcsUri: 'gs://my-bucket/studio/uploads/1/gameplay.mp4',
+        layoutType: 'classic-pip',
+    }, { ownBucket: 'my-bucket' });
+    assert.equal(badClip.ok, false);
+    assert.equal(badClip.status, 403);
+
+    // Foreign gameplay bucket blocked
+    const badGameplay = validateStudioComposeRequest({
+        clipGcsUris: ['gs://my-bucket/videos/c1.mp4'],
+        gameplayGcsUri: 'gs://other-bucket/gp.mp4',
+        layoutType: 'stacked',
+    }, { ownBucket: 'my-bucket' });
+    assert.equal(badGameplay.ok, false);
+    assert.equal(badGameplay.status, 403);
+
+    // Streamer-only needs no gameplayGcsUri and drops removeBackground
+    const streamerOnly = validateStudioComposeRequest({
+        clipGcsUris: ['gs://my-bucket/videos/c1.mp4'],
+        layoutType: 'streamer-only',
+        removeBackground: true,
+        volumes: { streamer: 99, gameplay: -5 },
+    }, { ownBucket: 'my-bucket' });
+    assert.equal(streamerOnly.ok, true);
+    assert.equal(streamerOnly.spec.gameplayGcsUri, null);
+    assert.equal(streamerOnly.spec.removeBackground, false);
+    assert.equal(streamerOnly.spec.volumes.streamer, 2);
+    assert.equal(streamerOnly.spec.volumes.gameplay, 0);
 });

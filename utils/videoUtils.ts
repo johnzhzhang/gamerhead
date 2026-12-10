@@ -559,11 +559,16 @@ export const compositePipVideo = async (
   // Setup Audio
   const audioCtx = new AudioContext();
   
-  // CRITICAL: Ensure AudioContext is running. 
-  // It might be suspended if too much time passed since user click (in stitchClips).
+  // CRITICAL: Ensure AudioContext is running, but NEVER hang forever!
+  // Chrome's user activation expires ~5s after click (e.g. after server stitching),
+  // and `audioCtx.resume()` without an active gesture stays pending indefinitely
+  // instead of rejecting — causing an infinite hang if awaited bare.
   if (audioCtx.state === 'suspended') {
       try {
-          await audioCtx.resume();
+          await Promise.race([
+              audioCtx.resume(),
+              new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+          ]);
       } catch (e) {
           console.warn("Failed to resume AudioContext", e);
       }
@@ -618,15 +623,59 @@ export const compositePipVideo = async (
   return new Promise(async (resolve, reject) => {
     let animationFrameId: number;
     let isRecording = false;
+    let settled = false;
+    let lastProgressReport = 0;
+    let lastBgTime = -1;
+    let stagnantTicks = 0;
+
+    // Watchdog prevents silent infinite hangs if Chrome pauses a backgrounded
+    // hidden video element or fails to fire `onended`.
+    const watchdog = setInterval(() => {
+      if (!isRecording || settled) return;
+      const dur = Number(bgVideo.duration) || 0;
+      const cur = Number(bgVideo.currentTime) || 0;
+      if (dur > 0 && (bgVideo.ended || cur >= dur - 0.08)) {
+        if (mediaRecorder.state === 'recording') mediaRecorder.stop();
+        return;
+      }
+      if (Math.abs(cur - lastBgTime) < 0.01) {
+        stagnantTicks += 1;
+        if (stagnantTicks === 3 && bgVideo.paused && !bgVideo.ended) {
+          bgVideo.play().catch(() => {});
+        }
+        if (stagnantTicks >= 15) {
+          clearInterval(watchdog);
+          isRecording = false;
+          cancelAnimationFrame(animationFrameId);
+          if (mediaRecorder.state === 'recording') {
+            try { mediaRecorder.stop(); } catch { /* ignore */ }
+          }
+          if (!settled) {
+            settled = true;
+            audioCtx.close().catch(() => {});
+            cleanupVideo(bgVideo);
+            cleanupVideo(overlayVideo);
+            URL.revokeObjectURL(gameplayUrl);
+            reject(new Error("Browser video playback stalled (tab may be throttled). Keep tab active or retry."));
+          }
+        }
+      } else {
+        lastBgTime = cur;
+        stagnantTicks = 0;
+      }
+    }, 1000);
 
     mediaRecorder.onstop = () => {
+      clearInterval(watchdog);
       isRecording = false;
       cancelAnimationFrame(animationFrameId);
+      if (settled) return;
+      settled = true;
       
       const blob = new Blob(chunks, { type: mimeType });
       
       // Cleanup
-      audioCtx.close();
+      audioCtx.close().catch(() => {});
       cleanupVideo(bgVideo);
       cleanupVideo(overlayVideo);
       URL.revokeObjectURL(gameplayUrl);
@@ -635,10 +684,15 @@ export const compositePipVideo = async (
     };
 
     mediaRecorder.onerror = (e) => {
+        clearInterval(watchdog);
         isRecording = false;
         cancelAnimationFrame(animationFrameId);
+        if (settled) return;
+        settled = true;
+        audioCtx.close().catch(() => {});
         cleanupVideo(bgVideo);
         cleanupVideo(overlayVideo);
+        URL.revokeObjectURL(gameplayUrl);
         reject(new Error("MediaRecorder Error: " + (e as any).error?.message));
     };
 
@@ -674,6 +728,15 @@ export const compositePipVideo = async (
               mediaRecorder.stop();
           }
           return;
+      }
+
+      if (onProgress && Date.now() - lastProgressReport > 500) {
+          lastProgressReport = Date.now();
+          const cur = Math.floor(bgVideo.currentTime || 0);
+          const dur = Math.ceil(bgVideo.duration || 0);
+          if (dur > 0) {
+              onProgress(`Compositing in browser (${cur}s / ${dur}s)...`);
+          }
       }
 
       // Draw Background (Gameplay)
@@ -921,14 +984,17 @@ export const compositePipVideo = async (
     } catch (e) {
         console.warn("Autoplay blocked/failed. Attempting fallback.", e);
         
-        // Try resuming context again if play failed, just in case
+        // Try resuming context again with a short timeout so it can never deadlock
         if (audioCtx.state === 'suspended') {
-            try { await audioCtx.resume(); } catch(resErr) { console.error(resErr); }
+            try {
+                await Promise.race([
+                    audioCtx.resume(),
+                    new Promise<void>((resolve) => setTimeout(resolve, 1000)),
+                ]);
+            } catch(resErr) { console.error(resErr); }
         }
 
         // Fallback: Mute elements (HTML video requirement for autoplay without gesture)
-        // If AudioContext is running, we might still get audio if we are lucky with cross-origin policies,
-        // but often muted elements yield silence. This prevents the HANG though.
         bgVideo.muted = true;
         overlayVideo.muted = true;
         
@@ -937,7 +1003,14 @@ export const compositePipVideo = async (
             draw();
         } catch (e2) {
             console.error("Playback failed completely", e2);
-            mediaRecorder.stop();
+            clearInterval(watchdog);
+            isRecording = false;
+            settled = true;
+            try { if (mediaRecorder.state === 'recording') mediaRecorder.stop(); } catch { /* ignore */ }
+            audioCtx.close().catch(() => {});
+            cleanupVideo(bgVideo);
+            cleanupVideo(overlayVideo);
+            URL.revokeObjectURL(gameplayUrl);
             reject(new Error("Video playback failed. Browser blocked autoplay."));
         }
     }

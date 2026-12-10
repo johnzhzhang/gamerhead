@@ -604,3 +604,88 @@ export const saveExportToGcs = async (
     const data = await res.json();
     return data.gcsUri;
 };
+
+/**
+ * Upload a gameplay file straight to GCS via a v4 signed PUT URL for
+ * server-side Studio FFmpeg composition (bypasses Cloud Run's 32 MiB body cap).
+ */
+export const uploadStudioGameplay = async (
+    file: File,
+    onProgress?: (fraction: number) => void,
+): Promise<string> => {
+    const contentType = file.type || 'video/mp4';
+    const { uploadUrl, gcsUri, requiredHeaders } = await apiFetch('/api/media/gameplay-upload-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contentType, sizeBytes: file.size }),
+    });
+
+    await new Promise<void>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('PUT', uploadUrl, true);
+        Object.entries(requiredHeaders || {}).forEach(([k, v]) => xhr.setRequestHeader(k, String(v)));
+        xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total);
+        };
+        xhr.onload = () => (xhr.status >= 200 && xhr.status < 300
+            ? resolve()
+            : reject(new Error(`Gameplay upload refused by Cloud Storage (HTTP ${xhr.status}).`)));
+        xhr.onerror = () => reject(new Error('Gameplay upload blocked before reaching Cloud Storage (network/CORS).'));
+        xhr.onabort = () => reject(new Error('Gameplay upload cancelled.'));
+        xhr.send(file);
+    });
+
+    return gcsUri;
+};
+
+/**
+ * Server-side FFmpeg Studio composition (same pipeline as Autopilot):
+ * joins clips straight from GCS, composites PiP / Stacked / Cutout + burns
+ * subtitles in a single server pass, persists MP4 to GCS, and fetches the
+ * rendered blob back through the authenticated same-origin proxy.
+ */
+export const composeMixServer = async (params: {
+    clipGcsUris: string[];
+    gameplayGcsUri?: string;
+    layoutType: string;
+    targetRatio: string;
+    pipPlacement?: string;
+    stackedPlacement?: string;
+    volumes?: { gameplay: number; streamer: number };
+    removeBackground?: boolean;
+    subtitleSrt?: string;
+    onProgress?: (msg: string) => void;
+}): Promise<RenderResult> => {
+    params.onProgress?.(
+        params.layoutType === 'streamer-only'
+            ? (params.subtitleSrt ? 'Stitching & burning subtitles on server (FFmpeg)...' : 'Stitching clips on server (FFmpeg)...')
+            : (params.subtitleSrt ? 'Compositing mix & burning subtitles on server (FFmpeg)...' : 'Compositing final mix on server (FFmpeg)...')
+    );
+
+    const { gcsUri } = await apiFetch('/api/gemini/compose-mix', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            clipGcsUris: params.clipGcsUris,
+            gameplayGcsUri: params.gameplayGcsUri,
+            layoutType: params.layoutType,
+            targetRatio: params.targetRatio,
+            pipPlacement: params.pipPlacement,
+            stackedPlacement: params.stackedPlacement,
+            volumes: params.volumes,
+            removeBackground: Boolean(params.removeBackground),
+            subtitleSrt: params.subtitleSrt || '',
+        }),
+    });
+
+    params.onProgress?.('Fetching finished MP4...');
+    const dlRes = await authFetch(`/api/media/object?uri=${encodeURIComponent(gcsUri)}`);
+    if (!dlRes.ok) {
+        const errText = await dlRes.text().catch(() => dlRes.statusText);
+        throw new Error(`Failed to download finished video (${dlRes.status}): ${errText}`);
+    }
+    return {
+        blob: await dlRes.blob(),
+        gcsUri,
+    };
+};

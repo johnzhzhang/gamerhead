@@ -106,6 +106,7 @@ import {
     hydrateVideoJobContext,
     decideStudioQcOutcome,
     finalizeFromPriorCandidates,
+    validateStudioComposeRequest,
 } from './lib/studio.js';
 
 const require = createRequire(import.meta.url);
@@ -3086,6 +3087,133 @@ apiRouter.post('/gemini/save-export', upload.any(), async (req, res) => {
     } catch (err) {
         console.error('[GCS] save-export error:', err);
         res.status(500).json({ error: 'Failed to save export: ' + err.message });
+    }
+});
+
+// POST /api/media/gameplay-upload-url
+// Body: { contentType: string, sizeBytes: number }
+// Returns: { uploadUrl, gcsUri, uploadId, expiresAt, requiredHeaders }
+//
+// Lets Interactive Studio upload gameplay footage (up to 250 MB) straight to
+// Cloud Storage for server-side FFmpeg mixing, bypassing Cloud Run's 32 MiB
+// HTTP/1 request body limit and avoiding browser-side MediaRecorder hangs.
+apiRouter.post('/media/gameplay-upload-url', async (req, res) => {
+    if (!GCS_BUCKET_NAME) {
+        return res.status(503).json({ error: 'No GCS bucket configured on this deployment.' });
+    }
+    const check = validateUploadRequest(req.body || {}, { maxBytes: AUTOPILOT_UPLOAD_MAX_BYTES });
+    if (!check.ok) return res.status(check.status).json({ error: check.error });
+    const { contentType, size } = check;
+
+    try {
+        const uploadId = randomUUID();
+        const objectName = `studio/uploads/${uploadId}/gameplay.${check.ext}`;
+        const expiresAt = Date.now() + AUTOPILOT_UPLOAD_TTL_MS;
+
+        const [uploadUrl] = await getStorage()
+            .bucket(GCS_BUCKET_NAME)
+            .file(objectName)
+            .getSignedUrl({
+                version: 'v4',
+                action: 'write',
+                expires: expiresAt,
+                contentType,
+            });
+
+        console.log(`[Studio] gameplay upload URL for ${objectName} (${(size / 1048576).toFixed(1)} MB)`);
+        res.json({
+            uploadUrl,
+            gcsUri: `gs://${GCS_BUCKET_NAME}/${objectName}`,
+            uploadId,
+            expiresAt,
+            requiredHeaders: { 'Content-Type': contentType },
+        });
+    } catch (err) {
+        console.error('[Studio] gameplay-upload-url error:', err);
+        res.status(500).json({ error: 'Failed to create upload URL: ' + err.message });
+    }
+});
+
+// POST /api/gemini/compose-mix
+// Body: { clipGcsUris: string[], gameplayGcsUri?: string, layoutType, targetRatio, pipPlacement?, stackedPlacement?, volumes?, removeBackground?, subtitleSrt? }
+// Returns: { gcsUri: string, concatMode: string }
+//
+// Server-side FFmpeg composition for Interactive Studio — uses the exact same
+// `concatClipsSafely` + `composeVideo` + `buildAssFromSrt` pipeline as Autopilot.
+// Eliminates browser AudioContext.resume() deadlocks, tab-throttling hangs, and
+// Cloud Run 32 MiB upload failures on MediaRecorder exports.
+apiRouter.post('/gemini/compose-mix', async (req, res) => {
+    const check = validateStudioComposeRequest(req.body || {}, { ownBucket: GCS_BUCKET_NAME });
+    if (!check.ok) return res.status(check.status).json({ error: check.error });
+    const spec = check.spec;
+
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'gh-studio-mix-'));
+    const startedAt = Date.now();
+    try {
+        // 1. Download all clips (and gameplay if needed) straight from GCS in parallel
+        const clipPaths = spec.clipGcsUris.map((_, i) => path.join(tmpDir, `clip_${String(i).padStart(3, '0')}.mp4`));
+        const downloads = spec.clipGcsUris.map((uri, i) => downloadGcsToFile(uri, clipPaths[i]));
+        let gameplayLocal = null;
+        if (spec.layoutType !== 'streamer-only' && spec.gameplayGcsUri) {
+            gameplayLocal = path.join(tmpDir, 'gameplay.src');
+            downloads.push(downloadGcsToFile(spec.gameplayGcsUri, gameplayLocal));
+        }
+        await Promise.all(downloads);
+
+        // 2. Concatenate clips safely (zero-loss copy if homogeneous, normalized re-encode if mixed)
+        let streamerTrack = path.join(tmpDir, 'streamer.mp4');
+        const concatInfo = await concatClipsSafely(clipPaths, streamerTrack, tmpDir);
+        console.log(`[Studio] compose-mix stitched ${clipPaths.length} clips (${concatInfo.mode})`);
+
+        // 3. Composite + single-pass subtitle burn-in (exact parity with Autopilot)
+        let deliverable = streamerTrack;
+        const isComposite = spec.layoutType !== 'streamer-only';
+        if (isComposite) {
+            const subtitlesAss = spec.subtitleSrt
+                ? ({ width, height, avoid }) => buildAssFromSrt(spec.subtitleSrt, { width, height }, { avoid })
+                : null;
+            deliverable = path.join(tmpDir, 'final.mp4');
+            await composeVideo({
+                gameplayPath: gameplayLocal,
+                streamerPath: streamerTrack,
+                outputPath: deliverable,
+                layout: spec.layoutType,
+                targetRatio: spec.targetRatio,
+                pipPlacement: spec.pipPlacement,
+                stackedPlacement: spec.stackedPlacement,
+                volumes: spec.volumes,
+                removeBackground: spec.removeBackground,
+                subtitlesAss,
+            });
+        } else if (spec.subtitleSrt) {
+            deliverable = await burnSrtIntoVideo(streamerTrack, spec.subtitleSrt, tmpDir, 'streamer-sub.mp4');
+        } else {
+            const meta = await probeMedia(deliverable);
+            if (!(meta.duration > 0)) throw new Error('Concatenated video has no duration');
+        }
+
+        // 4. Persist finished MP4 directly to GCS (client pulls via /api/media/object)
+        const label = isComposite
+            ? (spec.subtitleSrt ? 'mix-subtitled' : 'mix')
+            : (spec.subtitleSrt ? 'streamer-subtitled' : 'streamer');
+        const gcsUri = await uploadExportToBucket({
+            localPath: deliverable,
+            ext: 'mp4',
+            contentType: 'video/mp4',
+            label,
+        });
+        if (!gcsUri) {
+            return res.status(500).json({ error: 'Failed to store the finished video in cloud storage.' });
+        }
+
+        const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+        console.log(`[Studio] compose-mix finished in ${elapsedSec}s → ${gcsUri}`);
+        res.json({ gcsUri, concatMode: concatInfo.mode });
+    } catch (err) {
+        console.error('[Studio] compose-mix error:', err);
+        res.status(500).json({ error: err.message || 'Server composition failed.' });
+    } finally {
+        await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
 });
 

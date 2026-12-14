@@ -448,7 +448,8 @@ export const compositePipVideo = async (
   let overlayX = 0, overlayY = 0, overlayWidth = 0, overlayHeight = 0;
   
   if (layout === 'classic-pip') {
-      // 10% Area (Reduced to 0.1 multiplier)
+      // 10% Area; cutout mode sits flush on the bottom edge for bottom placements
+      // so a waist-up streamer rises naturally from the bottom without floating.
       const totalArea = width * height;
       const targetArea = totalArea * 0.1;
       const overlayAspectRatio = overlayVideo.videoWidth / overlayVideo.videoHeight;
@@ -457,6 +458,7 @@ export const compositePipVideo = async (
       overlayHeight = overlayWidth / overlayAspectRatio;
 
       const padding = width * 0.02;
+      const bottomY = removeBackground ? height - overlayHeight : height - overlayHeight - padding;
       
       // Calculate Position based on Placement
       switch (pipPlacement) {
@@ -470,15 +472,15 @@ export const compositePipVideo = async (
               break;
           case 'bottom-left':
               overlayX = padding;
-              overlayY = height - overlayHeight - padding;
+              overlayY = bottomY;
               break;
           case 'bottom-right':
               overlayX = width - overlayWidth - padding;
-              overlayY = height - overlayHeight - padding;
+              overlayY = bottomY;
               break;
           default: // Default to bottom-left
               overlayX = padding;
-              overlayY = height - overlayHeight - padding;
+              overlayY = bottomY;
       }
 
   } 

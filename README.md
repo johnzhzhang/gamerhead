@@ -549,7 +549,7 @@ If a render falls below threshold it is automatically re-rolled (`GREENSCREEN_RE
 
 | Layout | Background removal |
 |---|---|
-| `classic-pip` | Available. The rounded corners, white stroke and drop shadow are dropped — a keyed person inside a webcam frame defeats the point |
+| `classic-pip` | Available. The rounded corners, white stroke and drop shadow are dropped — a keyed person inside a webcam frame defeats the point. Keeps the standard 10% box area and sits flush on the bottom edge for `bottom-left` / `bottom-right` so the streamer rises naturally from the bottom of the frame |
 | `stacked` | Not offered: the streamer fills its whole slot, so keying would leave a hole |
 | `streamer-only` | Not offered: there is no gameplay to sit on |
 
@@ -571,6 +571,7 @@ When the streamer clip ends before the gameplay, its last frame is held — in b
   subsampling. Invisible at picture-in-picture size; it would show on a
   full-height overlay.
 - **Supersampled soft-matte keying.** Instead of a hard binary 0/255 key and square `erosion` at picture-in-picture size (which creates jagged staircase edges on hair and shoulders), the compositor computes a continuous scale-invariant soft alpha matte at native 720p (capped at 2× PiP for 4K sources), applies full-resolution green `despill` plus an isotropic Gaussian matte feather/choke (`CUTOUT_EDGE_CHOKE`, default `3`; `0` keeps pure anti-alias feathering with zero inward shrink), and downscales RGBA to the PiP box with Lanczos filtering for 2× supersampled anti-aliasing.
+- **Per-clip green-screen QC & broadcast audio mix.** In cutout mode, every rendered clip runs a fast 3-point green-screen integrity check (start, midpoint, near-end) inside `runClipQc` so a single drifting shot auto-retries immediately instead of breaking final compositing. Final FFmpeg composition also levels streamer voice loudness (`dynaudnorm`) and automatically ducks gameplay audio (`sidechaincompress`) while the streamer speaks.
 - Hair detail is naturally feathered, though ultra-fine stray hairs remain bounded by `yuv420p` video chroma subsampling.
 
 ## Autopilot: batch production

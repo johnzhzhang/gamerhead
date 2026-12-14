@@ -254,4 +254,42 @@ test('compactClipQcRecord keeps payload small and filters unknown issue codes', 
     assert.deepStrictEqual(rec.repairedIssues, ['phone_screen_leak']);
     assert.strictEqual(rec.summary.length, 160);
     assert.ok(QC_ISSUE_CODES.includes('phone_screen_leak'));
+    assert.ok(QC_ISSUE_CODES.includes('green_screen_broken'));
+});
+
+test('combineQcResults flags green_screen_broken and buildQcRetryGuidance locks #00FF00 on retry', () => {
+    const cleanAudio = { checked: true, pass: true, issues: [] };
+    const cleanModel = {
+        pass: true,
+        hasPhoneScreenLeak: false,
+        hasUiArtifact: false,
+        speechCutoff: false,
+        speechStallOrRepeat: false,
+        toneMismatch: false,
+        heardTranscript: 'Check this out!',
+        summary: 'Natural delivery.',
+        fixHint: '',
+    };
+    const brokenGreen = {
+        checked: true,
+        isGreenScreen: false,
+        fraction: 0.04,
+        minFraction: 0.04,
+        fractions: [0.46, 0.04, 0.05],
+    };
+
+    const failed = combineQcResults({ audioQc: cleanAudio, modelQc: cleanModel, greenScreenQc: brokenGreen });
+    assert.strictEqual(failed.checked, true);
+    assert.strictEqual(failed.pass, false);
+    assert.deepStrictEqual(failed.issues, ['green_screen_broken']);
+    assert.strictEqual(failed.score, 50);
+    assert.match(failed.summary, /Green screen integrity dropped \(4%\)/);
+
+    const guidance = buildQcRetryGuidance({ issues: failed.issues, fixHint: '', serious: false });
+    assert.ok(guidance.some((line) => /#00FF00/.test(line)), 'retry guidance must reinforce pure #00FF00 backdrop');
+
+    const okGreen = { checked: true, isGreenScreen: true, fraction: 0.45, minFraction: 0.45, fractions: [0.47, 0.46, 0.45] };
+    const passed = combineQcResults({ audioQc: cleanAudio, modelQc: cleanModel, greenScreenQc: okGreen });
+    assert.strictEqual(passed.pass, true);
+    assert.deepStrictEqual(passed.issues, []);
 });

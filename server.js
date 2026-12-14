@@ -91,6 +91,7 @@ import {
     probeClipStreams,
     concatClipsSafely,
     sliceVideoTail,
+    measureClipGreenScreen,
     measureGreenScreenImage,
     hasPngAlpha,
     measureTransparentImage,
@@ -2343,6 +2344,7 @@ const finalizeStudioVideoAttempt = async ({ handle, finalUri, extendedUsed = fal
                 avatarPrompt: job.avatarPrompt,
                 toneMode: job.toneMode,
                 dialoguePacing: job.dialoguePacing,
+                removeBackground: Boolean(job.removeBackground),
             },
         },
     });
@@ -3927,12 +3929,14 @@ const awaitVideoHandle = async ({ operationName, api }, { timeoutMs = 10 * 60 * 
 };
 
 /**
- * Deterministic FFmpeg audio QC on one rendered clip (<100ms, $0).
- *
- * Uses `-vn` (audio-only decode) so CPU overhead is negligible even under full
- * Autopilot concurrency. Fail-open: returns null if the clip cannot be probed.
+ * Deterministic FFmpeg local QC on one rendered clip (<150ms, $0):
+ *  - Audio-only decode (`-vn`) for silence/cutoff/stall inspection.
+ *  - When `checkGreenScreen` is enabled (cutout mode), samples 3 frames
+ *    (start, midpoint, near-end) on the SAME downloaded clip so a single
+ *    drifting shot triggers an automatic per-clip retry instead of breaking
+ *    final compositing.
  */
-const inspectClipAudio = async (gcsUri, { hasDialogue = true } = {}) => {
+const inspectClipLocal = async (gcsUri, { hasDialogue = true, checkGreenScreen = false } = {}) => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'gh-qc-'));
     try {
         const clipPath = path.join(tmpDir, 'clip.mp4');
@@ -3944,23 +3948,34 @@ const inspectClipAudio = async (gcsUri, { hasDialogue = true } = {}) => {
         ], { maxBuffer: 4 * 1024 * 1024 });
 
         const durationSecs = parseFfmpegDuration(fullStderr);
-        let tailStderr = '';
-        if (durationSecs > 0.5) {
-            const tailWindow = Math.min(0.25, durationSecs * 0.15);
-            const tailStart = Math.max(0, durationSecs - tailWindow).toFixed(3);
-            const tailRes = await execFileAsync('ffmpeg', [
-                '-hide_banner', '-ss', tailStart, '-i', clipPath, '-vn',
-                '-af', 'volumedetect',
-                '-f', 'null', '-',
-            ], { maxBuffer: 2 * 1024 * 1024 });
-            tailStderr = tailRes.stderr || '';
-        }
+        const [tailStderr, greenScreenQc] = await Promise.all([
+            (async () => {
+                if (!(durationSecs > 0.5)) return '';
+                const tailWindow = Math.min(0.25, durationSecs * 0.15);
+                const tailStart = Math.max(0, durationSecs - tailWindow).toFixed(3);
+                const tailRes = await execFileAsync('ffmpeg', [
+                    '-hide_banner', '-ss', tailStart, '-i', clipPath, '-vn',
+                    '-af', 'volumedetect',
+                    '-f', 'null', '-',
+                ], { maxBuffer: 2 * 1024 * 1024 });
+                return tailRes.stderr || '';
+            })(),
+            checkGreenScreen
+                ? measureClipGreenScreen(clipPath, { duration: durationSecs }).catch((err) => {
+                    console.warn('[QC] green-screen clip probe skipped:', err.message);
+                    return null;
+                })
+                : Promise.resolve(null),
+        ]);
 
         const parsed = parseFfmpegAudioOutput(fullStderr, tailStderr);
-        return evaluateAudioQc(parsed, { hasDialogue });
+        return {
+            audioQc: evaluateAudioQc(parsed, { hasDialogue }),
+            greenScreenQc,
+        };
     } catch (err) {
-        console.warn('[Autopilot] audio QC probe skipped:', err.message);
-        return null;
+        console.warn('[Autopilot] local FFmpeg QC probe skipped:', err.message);
+        return { audioQc: null, greenScreenQc: null };
     } finally {
         await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -4027,16 +4042,18 @@ const inspectClipMultimodal = async ({ gcsUri, segment, job }) => {
     }
 };
 
-/** Run FFmpeg audio QC + Gemini multimodal QC in parallel and combine results. */
+/** Run FFmpeg audio + green-screen QC + Gemini multimodal QC in parallel and combine results. */
 const runClipQc = async ({ gcsUri, segment, job }) => {
     const hasDialogue = Boolean(String(segment?.dialogue || '').replace(/^\s*\[[^\]]*\]\s*/, '').trim());
-    const [audioQc, modelQc] = await Promise.all([
-        inspectClipAudio(gcsUri, { hasDialogue }),
+    const checkGreenScreen = Boolean(job?.spec?.removeBackground);
+    const [{ audioQc, greenScreenQc }, modelQc] = await Promise.all([
+        inspectClipLocal(gcsUri, { hasDialogue, checkGreenScreen }),
         inspectClipMultimodal({ gcsUri, segment, job }),
     ]);
     return {
-        ...combineQcResults({ audioQc, modelQc }),
+        ...combineQcResults({ audioQc, modelQc, greenScreenQc }),
         audioMetrics: audioQc?.metrics || null,
+        greenScreen: greenScreenQc || null,
     };
 };
 

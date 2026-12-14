@@ -124,6 +124,7 @@ const STAGE_LABEL: Record<string, string> = {
 
 const QC_ISSUE_LABEL: Record<string, string> = {
   empty_audio: 'missing audio',
+  green_screen_broken: 'green screen broken',
   phone_screen_leak: 'phone screen visible',
   ui_artifact: 'fake UI / text overlay',
   speech_cutoff: 'speech cut off at end',

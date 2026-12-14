@@ -39,8 +39,8 @@ Every AI call runs server-side through Vertex AI with Application Default Creden
 | **Script generation** | `gemini-4-hydrogen` (GA; switchable to `gemini-4-argon` via `SCRIPT_MODEL`) reads your gameplay video plus the project details and returns a timed shot list (start/end, duration, `sceneMood`, `vocalTone`, `facialExpression`, streamer action, dialogue) as structured JSON. Both Interactive Studio and Autopilot enforce deterministic shot planning (3–10 s default on Omni 1.2, overridable up to 15 s) and a two-sided word/syllable budget gate before rendering clips. Optional Google Search grounding pulls in real facts about the game. |
 | **Avatar generation** | `gemini-nano-banana-3` (GA Dec 8, 2026; overridable via `AVATAR_MODEL`) renders the streamer at the exact aspect ratio the layout needs (~2.5× faster than 2.1 at the same 1K price), prioritizing the user's requested scene/props with an emotionally neutral default expression and strict phone-back-only / anti-UI framing. You can supply a reference image to lock the character's look. Every generated avatar is persisted to `gs://<bucket>/avatars/` and listed in the Avatar Lab so it can be reused without paying for a new generation. |
 | **Clip generation** | `gemini-omni-1.2-flash` (GA, Standard PayGo, 3–15 s single-shot video with synchronized audio) animates the avatar per shot, supporting native `extend` shot continuity, same-person serious mood start frames (Nano Banana 3), and automated FFmpeg + Gemini 4 clip QC with targeted retry. The model is not user-selectable: the server retries RAI `content_blocked` with softened framing and keeps `veo-3.1-fast-generate-001` as a last-resort safety net for ≤8 s clips. Generate one take or two in parallel in the Studio, or run full batches in Autopilot. |
-| **Composition** | Both Interactive Studio (`POST /api/gemini/compose-mix`) and Autopilot concatenate clips, composite picture-in-picture / stacked / streamer-only layouts with audio mixing, and burn subtitles in a single server-side FFmpeg pass (with browser Canvas/MediaRecorder kept only as a local fallback when no GCS bucket is configured). |
-| **Background removal** | Optional, picture-in-picture only. Nano Banana 3 generates a native RGBA transparent PNG cutout (`imageConfig.background = "TRANSPARENT"`), stored cleanly as a transparent asset and flattened onto mathematically exact `#00FF00` right before video generation so the streamer keys cleanly over gameplay with zero green bounce spill. |
+| **Composition** | Both Interactive Studio (`POST /api/gemini/compose-mix`) and Autopilot concatenate clips, composite picture-in-picture / stacked / streamer-only layouts with broadcast voice leveling (`dynaudnorm`) + automatic gameplay audio ducking (`sidechaincompress`), and burn subtitles in a single server-side FFmpeg pass (with browser Canvas/`MediaRecorder` kept only as a local fallback when no GCS bucket is configured). |
+| **Background removal** | Optional, picture-in-picture only. Nano Banana 3 generates a native RGBA transparent PNG cutout (`imageConfig.background = "TRANSPARENT"`), stored cleanly as a transparent asset and flattened onto mathematically exact `#00FF00` right before video generation. Compositing uses supersampled soft-matte Gaussian keying with bottom-flush placement at the standard 10% PiP box area, backed by per-clip 3-point green-screen QC (`green_screen_broken`). |
 | **Burned-in subtitles** | Optional. Built from the script dialogue and burned by FFmpeg onto the full frame. Type is sized to the width, each shot's line is split into consecutive captions of one line (two at most), and captions stay at the bottom without covering the streamer — in the band beside a bottom picture-in-picture box (type shrinks there on portrait so lines stay single), above a full-width stacked slot. Same layout in the wizard and Autopilot (`lib/subtitles.js`). |
 | **Preview before download** | Every export can be played inline in the browser before you keep it. |
 | **Durable output** | Clips land in `gs://<bucket>/videos/`, finished renders in `gs://<bucket>/exports/YYYY/MM/`. |
@@ -160,7 +160,7 @@ gcloud beta iap web add-iam-policy-binding \
 | `AUTOPILOT_COMPOSE_CONCURRENCY` | no | Parallel ffmpeg composites. Defaults to `2`; bounded by container CPU. |
 | `AUTOPILOT_MAX_CLIPS_PER_JOB` | no | Cost breaker: refuses a job that would need more clips than this. Defaults to `60`. |
 | `AUTOPILOT_MAX_CLIP_SECONDS` | no | Maximum duration of one planned Autopilot shot (4–15 s, capped by `VIDEO_MODEL`). Defaults to `10` on Omni 1.2 (empirical sweet spot for verbatim zero-repeat speech: 15 s → `[8, 7]`, 30 s → `[10, 10, 10]`, 60 s → `6×10 s`). |
-| `AUTOPILOT_QC_ENABLED` | no | Automated clip-level QC gate (FFmpeg audio tail/stall inspection + Gemini 4 Hydrogen `LOW` thinking multimodal audit with targeted single-clip retry). Defaults to `1` (enabled); set to `0` to disable. |
+| `AUTOPILOT_QC_ENABLED` | no | Automated clip-level QC gate (FFmpeg audio tail/stall inspection + 3-point green-screen integrity check in cutout mode + Gemini 4 Hydrogen `LOW` thinking multimodal audit with targeted single-clip retry). Defaults to `1` (enabled); set to `0` to disable. |
 | `AUTOPILOT_QC_MAX_RETRIES` | no | Maximum targeted single-clip retries when QC flags a defect (0–2; alias `AUTOPILOT_QC_RETRIES`). Defaults to `1`. If all attempts still have a defect, the cleanest take is kept and flagged `⚠ Review` in the UI. |
 | `AUTOPILOT_CONTINUITY_ENABLED` | no | Defaults to `1` on Gemini Omni 1.2 (`0` to default to parallel clips). Chains multi-shot clips sequentially via native Omni 1.2 `extend` + frame-accurate tail slicing so pose, phone grip, and voice stay seamless across cuts. Toggleable per batch in the Autopilot UI. |
 | `AUTOPILOT_MOOD_STARTFRAME_ENABLED` | no | Defaults to `1` (`0` to disable). For dramatic/crisis/urgent footage, automatically generates one shared concerned/serious start frame from the approved avatar via Nano Banana 3 so frame 0 never opens with a smile. |
@@ -168,7 +168,7 @@ gcloud beta iap web add-iam-policy-binding \
 | `AUTOPILOT_VEO_CLIP_BUDGET` | no | How many clips of one batch may fall through to pay-as-you-go Veo (for ≤8 s clips). Defaults to 25% of the batch, minimum 4. |
 | `AUTOPILOT_UPLOAD_MAX_BYTES` | no | Gameplay upload ceiling. Defaults to 250 MB. |
 | `GREENSCREEN_RETRIES` | no | Re-rolls allowed when a cutout avatar or mood start frame comes back without a usable transparent background (Nano Banana 3) or green screen (legacy models). Defaults to `2`. |
-| `CUTOUT_EDGE_CHOKE` | no | Pixels of alpha erosion applied to remove edge halo around the keyed subject. Defaults to `3`; `0` disables it. |
+| `CUTOUT_EDGE_CHOKE` | no | Isotropic Gaussian matte choke strength (`0`–`6`) applied at supersampled resolution during soft-matte keying (`gblur` + `lut`) to remove dark edge halo without jagged erosion. Defaults to `3`; `0` keeps pure anti-alias feathering (`sigma=0.60`) with zero inward shrink. |
 | `PORT` | no | Defaults to `8080`. |
 | `NODE_ENV` | no | Anything other than `development` means production (static `dist/`). `development` mounts Vite middleware. |
 
@@ -211,7 +211,7 @@ Roles granted to the **Compute Service Account** (`PROJECT_NUMBER-compute@develo
 
 | Role | Why |
 |---|---|
-| `roles/aiplatform.user` | Call Gemini and Veo |
+| `roles/aiplatform.user` | Call Gemini 4, Nano Banana 3, Omni 1.2 and Veo |
 | `roles/datastore.user` | Read/write activity logs and project history |
 | `roles/storage.objectAdmin` (project + bucket) | Read/write clips and exports |
 | `roles/iam.serviceAccountTokenCreator` | Sign GCS URLs for downloads and previews |
@@ -252,7 +252,7 @@ the compute account does nothing — then reports on:
 |---|---|
 | `run`, `storage`, `firestore`, `aiplatform` APIs | the app at all |
 | `iamcredentials` API | **signed URLs**: gameplay upload, download links, previews |
-| `roles/aiplatform.user` | Gemini and Veo |
+| `roles/aiplatform.user` | Gemini 4, Nano Banana 3, Omni 1.2 and Veo |
 | `roles/datastore.user` | project history and job state |
 | `roles/storage.objectAdmin` | bucket objects |
 | `roles/iam.serviceAccountTokenCreator` | **`signBlob`**, which is what signs the URLs |
@@ -335,9 +335,13 @@ git pull
 ```
 
 New features ship switched **off**. A deployment that upgrades and stops there
-behaves exactly as before: `/api/autopilot/*` returns 404 and no Autopilot tab
+behaves as before for Autopilot: `/api/autopilot/*` returns 404 and no Autopilot tab
 appears, because the code checks `AUTOPILOT_ENABLED` at runtime rather than
 assuming the feature is wanted.
+
+> **Notes when upgrading from pre-v1.6 releases:**
+> - **Remove old pinned model env vars if present.** Because mode 2 preserves every existing variable, an older deployment that explicitly pinned `SCRIPT_MODEL`, `AVATAR_MODEL`, or `VIDEO_MODEL` will keep using those old IDs until you remove them (`gcloud run services update YOUR_SERVICE --region=YOUR_REGION --remove-env-vars="SCRIPT_MODEL,AVATAR_MODEL,VIDEO_MODEL,VIDEO_MODEL_FALLBACK"`).
+> - **Server-side Studio Full Mix uses the same signed PUT upload path as Autopilot.** Ensure `iamcredentials` API + `roles/iam.serviceAccountTokenCreator` (`./deploy.sh` → `3` → `4`) and a bucket CORS rule allowing `PUT` from your Cloud Run origin are in place, even if you leave Autopilot disabled.
 
 ### Turning Autopilot on afterwards
 
@@ -528,11 +532,11 @@ your gameplay.
 
 **Native transparent cutout for avatars, mathematically flat `#00FF00` for video.** Nano Banana 3 (`gemini-nano-banana-3`) natively supports genuine RGBA transparent PNG generation via `imageConfig.background = "TRANSPARENT"` (called directly on the Vertex AI global REST endpoint because `@google/genai@1.33.0` strips `imageConfig.background`). Both the initial avatar and any serious mood start frame are therefore generated and stored as crisp transparent RGBA PNGs (`colorType 6`, `pix_fmt=rgba`) — zero room background, zero green bounce light on skin or hair, and clean checkerboard previews in the UI.
 
-Video models (`gemini-omni-1.2-flash` and `veo-3.1-fast-generate-001`), however, output h264 `yuv420p` without an alpha channel, and feeding a raw transparent PNG directly into Omni turns transparent pixels into noisy white-speckled black. Right before video generation, `prepareCutoutStartFrame` (`lib/compose.js`) therefore detects any transparent PNG (including user-uploaded transparent cutouts!) and composites it in one fast FFmpeg pass (~0.3 s) onto mathematically exact `#00FF00` (`rgb(0,255,0)`). Omni 1.2 preserves that exact `#00FF00` field across the clip with zero gradient, zero green spill, and zero dark contour, while the user's saved avatar stays a clean transparent PNG.
+Video models (`gemini-omni-1.2-flash` and `veo-3.1-fast-generate-001`), however, output h264 `yuv420p` without an alpha channel, and feeding a raw transparent PNG directly into Omni turns transparent pixels into noisy white-speckled black. Right before video generation, `prepareCutoutStartFrame` (`lib/compose.js`) therefore detects any transparent PNG (including user-uploaded transparent cutouts!) and composites it in one lossless RGB FFmpeg pass (`overlay=0:0:format=rgb,format=rgb24`, ~0.3 s) onto mathematically exact `#00FF00` (`rgb(0,255,0)`). Omni 1.2 preserves that exact `#00FF00` field across the clip with zero gradient, zero green spill, and zero dark contour, while the user's saved avatar stays a clean transparent PNG.
 
 Legacy non-Nano-Banana-3 image models (when `AVATAR_MODEL` is overridden) automatically fall back to generating directly on a `#00FF00` green screen.
 
-**The key is a ratio test, not a colour match.** Even when a video model subtly shifts lighting or a legacy image model generates a non-flat green backdrop, `chromakey` distance to a single RGB value leaves shadowed corners behind. The test used instead is `g > 1.5 × max(r, b)` with a brightness floor, which is scale-invariant and handles both mathematically pure `#00FF00` (from flattened NB3 cutouts) and shaded green screens alike.
+**Scale-invariant soft-matte ratio keying (not hard colour matching or binary erosion).** Even when a video model subtly shifts lighting or a legacy image model generates a non-flat green backdrop, `chromakey` distance to a single RGB value leaves shadowed corners behind. Validation (`measureGreenScreen` / `measureClipGreenScreen`) therefore uses a scale-invariant ratio test (`g > 1.5 × max(r, b)` above brightness floor `28`), while the compositor itself computes a **continuous soft alpha ramp (`1.07..1.45`)** at native 720p (capped at 2× PiP for 4K sources), applies full-resolution green `despill` and isotropic Gaussian matte feather/choke (`CUTOUT_EDGE_CHOKE`, default `3`; `0` keeps pure anti-alias feathering with zero inward shrink), and downscales RGBA to the PiP box with Lanczos filtering for 2× supersampled anti-aliasing — eliminating the jagged staircase edges produced by hard binary keying + square erosion at PiP size.
 
 **Sampling a key colour from the corners does not work.** With head-and-shoulders framing the subject fills the bottom of the frame, so the bottom corners are not background — and in some generations the head fills the top. No fixed region is reliably background, which is why nothing is sampled: the ratio test needs no reference colour.
 
@@ -541,9 +545,11 @@ Legacy non-Nano-Banana-3 image models (when `AVATAR_MODEL` is overridden) automa
 Before a cutout avatar or mood start frame is stored or shown, it is measured server-side (`validateCutoutImage`):
 
 - **Nano Banana 3 (`background: "TRANSPARENT"`)**: verifies that the output is a real RGBA PNG (`colorType 4` or `6`) with at least 20% transparent pixels (`alpha < 128`).
-- **Legacy image models**: verifies that at least 20% of pixels read as chroma-key green.
+- **Legacy image models**: verifies that at least 25% of pixels (`MIN_GREEN_FRACTION = 0.25`) read as chroma-key green.
 
 If a render falls below threshold it is automatically re-rolled (`GREENSCREEN_RETRIES`, default 2). If every attempt falls short the best candidate is returned with a visible warning rather than failing silently.
+
+In addition, every rendered clip in cutout mode runs a fast **3-point green-screen integrity check** (`measureClipGreenScreen`: start, midpoint, near-end, `<150 ms`, `$0`) inside `runClipQc`. If a single clip drifts away from a clean green backdrop (`green_screen_broken`), QC immediately retries that shot with reinforced `#00FF00` backdrop instructions instead of breaking the final composite.
 
 ### Where it applies
 
@@ -557,7 +563,7 @@ The flag is dropped server-side for the layouts where it cannot work, rather tha
 
 ### Unified FFmpeg compositing (with browser fallback)
 
-Both Interactive Studio (`POST /api/gemini/compose-mix`) and Autopilot now composite through the same server-side FFmpeg keyer (`lib/compose.js`), guaranteeing identical cutout edges across both workflows. The browser Canvas fallback (`utils/videoUtils.ts`, used only in local development without GCS) implements the same ratio thresholds and despill pass.
+Both Interactive Studio (`POST /api/gemini/compose-mix`) and Autopilot composite through the same server-side FFmpeg engine (`lib/compose.js`), guaranteeing identical supersampled soft-matte cutout edges, bottom-flush framing, broadcast voice leveling (`dynaudnorm`), and automatic gameplay audio ducking (`sidechaincompress`) across both workflows. The browser Canvas fallback (`utils/videoUtils.ts`, used only in local development without GCS) implements matching soft-matte ratio feathering, despill, and bottom-flush placement.
 
 When the streamer clip ends before the gameplay, its last frame is held — in both modes and both compositors — rather than blanking the slot. Scripts are planned to match the gameplay length in 3–10 s shots (up to 15 s on Omni 1.2, or 4/6/8 s on Veo), so any fractional tail is held smoothly.
 
@@ -567,12 +573,9 @@ When the streamer clip ends before the gameplay, its last frame is held — in b
   prompt reinforces it, but automatic validation cannot tell "the shirt was keyed
   through" from "the background was keyed correctly". This one relies on the
   prompt and on the user looking at the confirmation image.
-- Roughly 9 px of soft edge, an unavoidable consequence of `yuv420p` chroma
-  subsampling. Invisible at picture-in-picture size; it would show on a
-  full-height overlay.
-- **Supersampled soft-matte keying.** Instead of a hard binary 0/255 key and square `erosion` at picture-in-picture size (which creates jagged staircase edges on hair and shoulders), the compositor computes a continuous scale-invariant soft alpha matte at native 720p (capped at 2× PiP for 4K sources), applies full-resolution green `despill` plus an isotropic Gaussian matte feather/choke (`CUTOUT_EDGE_CHOKE`, default `3`; `0` keeps pure anti-alias feathering with zero inward shrink), and downscales RGBA to the PiP box with Lanczos filtering for 2× supersampled anti-aliasing.
-- **Per-clip green-screen QC & broadcast audio mix.** In cutout mode, every rendered clip runs a fast 3-point green-screen integrity check (start, midpoint, near-end) inside `runClipQc` so a single drifting shot auto-retries immediately instead of breaking final compositing. Final FFmpeg composition also levels streamer voice loudness (`dynaudnorm`) and automatically ducks gameplay audio (`sidechaincompress`) while the streamer speaks.
-- Hair detail is naturally feathered, though ultra-fine stray hairs remain bounded by `yuv420p` video chroma subsampling.
+- **Ultra-fine stray hairs.** Hair edges are smoothly feathered by 2× supersampled
+  soft-matte keying, though single-pixel stray hairs remain bounded by the source
+  video's `yuv420p` 4:2:0 chroma subsampling.
 
 ## Autopilot: batch production
 
@@ -723,32 +726,37 @@ With duplicates gone, extra instances now share real work instead of repeating i
 — the same 30 s batch finished in 1m59s with three warm instances against 2m57s with
 one. That is a cost decision, not a default.
 
-### Two things Autopilot needs that the wizard does not
+### Shared direct GCS upload & server-side FFmpeg compositor
+
+Both Autopilot and Interactive Studio Full Mix now share the exact same upload and
+compositing pipeline (with browser Canvas/`MediaRecorder` kept only as a local-dev
+fallback when `GCS_BUCKET_NAME` is unset):
 
 **Gameplay is uploaded straight to Cloud Storage.** Cloud Run caps an HTTP/1
 request body at 32 MiB and the limit cannot be raised, while the UI accepts up to
-250 MB, so the browser PUTs the file to a v4 signed URL and the app never sees the
-bytes. This requires a **CORS rule on the bucket** — `deploy.sh` mode 3 → Autopilot configures
+250 MB, so the browser PUTs the file to a v4 signed URL (`POST /api/autopilot/upload-url`
+or `POST /api/media/gameplay-upload-url`) and the app never proxies the bytes. This
+requires a **CORS rule on the bucket** — `deploy.sh` mode 3 → Autopilot configures
 it and reads it back, because a missing rule fails uploads with an opaque browser
 error and no server-side trace.
 
-**Compositing happens in ffmpeg, not the browser.** The Studio composites
-picture-in-picture with Canvas and `MediaRecorder`, which cannot work with no tab
-open. `lib/compose.js` is a port of that geometry: same canvas sizes, the same
-cover-fit crop, a picture-in-picture box at 10% of the frame area with 2% padding,
-20 px rounded corners and a 6 px white stroke, the 30% / 35% stacked splits, and
-the same rule that output length follows the gameplay while the streamer's last
-frame is held once it ends. The only omission is the drop shadow behind the PiP box.
+**Compositing happens in FFmpeg (`lib/compose.js`), not the browser.** `lib/compose.js`
+reproduces the exact geometry (cover-fit gameplay crop, 10% picture-in-picture area
+with 2% padding, 20 px rounded corners and semi-transparent 6 px white stroke — or
+bottom-flush supersampled soft-matte cutout when background removal is on — 30% / 35%
+stacked splits, and last-frame hold when the streamer ends before the gameplay), plus
+**broadcast voice leveling** (`dynaudnorm`) and **automatic gameplay audio ducking**
+(`sidechaincompress`) whenever both tracks are audible. It passes the filtergraph inline
+via `-filter_complex` (compatible with FFmpeg 5–8).
 
 Two things keep it fast. The rounded-corner mask and the white stroke never change,
 so each is rendered once and looped; expressed as a full-length `geq` they were
 re-evaluated for every pixel of every frame and took 84 of 102 seconds of a 31 s
 composite on 2 vCPU. The loop is pixel-identical (PSNR ∞ over all 941 frames).
 Subtitles, when enabled, are burned onto the finished frame inside the same encode
-rather than in a pass of their own, styled for the real output size by the same code
-as the wizard's subtitle pass — so both paths caption alike, with one encode and one
-generation of compression fewer. Together that took a composite from about 122 s to about 20 s
-locally. Streamer-only has no composite to ride on and keeps the separate pass.
+rather than in a pass of their own (`lib/subtitles.js`), with one encode and one
+generation of compression fewer. Together that took a composite from about 122 s to
+about 20 s locally. Streamer-only has no composite to ride on and keeps the separate pass.
 
 ### Measured batch times
 
@@ -816,7 +824,7 @@ Changing any of these invalidates the script and shot list, because they all fee
 
 Every generated avatar is uploaded to the bucket and appears in an **Avatars in this project** strip under the Generate button. Clicking one puts it back into use without a new generation charge, which matters because avatar generation is not deterministic — regenerating never gives you the same streamer back.
 
-**Studio** — Unlocks once the form is valid and an avatar exists. Generate clips per shot (3–10 s, up to 15 s on Omni 1.2), one take or two in parallel. Toolbar toggles (all on by default, matching Autopilot) control **Seamless Extend** (Omni 1.2 native `extend`), **Mood Start Frame** (Nano Banana 3 serious opening frame for tragic/crisis shots), and **Auto QC** (FFmpeg audio + Gemini 4 multimodal inspection with 1 automatic targeted retry and clickable QC details drawer). Chain from the previous clip for continuity, or restart from the avatar. Then open the final page to preview or export.
+**Studio** — Unlocks once the form is valid and an avatar exists. Generate clips per shot (3–10 s, up to 15 s on Omni 1.2), one take or two in parallel. Toolbar toggles (all on by default, matching Autopilot) control **Seamless Extend** (Omni 1.2 native `extend`), **Mood Start Frame** (Nano Banana 3 serious opening frame for tragic/crisis shots), and **Auto QC** (FFmpeg audio + cutout 3-point green-screen + Gemini 4 multimodal inspection with 1 automatic targeted retry and clickable QC details drawer). Chain from the previous clip for continuity, or restart from the avatar. Then open the final page to preview or export.
 
 Text inputs use IME-safe wrappers (`components/TextInput.tsx`): while a composition is in progress the DOM node owns its text and the parent is not notified until `compositionend`, so re-renders cannot interrupt Chinese/Japanese/Korean input.
 
@@ -848,28 +856,10 @@ History is scoped by identity: `ownerEmail` comes from the IAP header, the verif
 
 Two export shapes, each available as **preview** or **download**. The render pipeline is identical; only delivery differs.
 
-### Output resolution and bitrate
+### Output resolution, audio mix, and bitrate
 
-The Full Mix composite follows the gameplay's own resolution instead of always
-rendering 1080p, because a hard-coded 1920x1080 canvas discarded a 1440p or 4K
-recording before the encoder ever saw it. 1080p is the floor, so a smaller
-recording is never upscaled, and 1440p is the ceiling: every pixel is paid for three
-times over — background draw, per-pixel key, encode — inside a 33 ms frame, and
-measured headless without a GPU that runs 11.4 ms at 1080p, 18.3 ms at 1440p and
-22.6 ms at 4K, which leaves too little margin on a slow machine.
-
-The bitrate scales with the frame at a quarter bit per pixel per frame — about
-15.5 Mbps at 1080p, 27.6 at 1440p. It used to be a flat 10 Mbps, which is thin for
-gameplay footage at 1080p and would have been starvation at 1440p, so raising the
-resolution without raising the rate would have bought nothing.
-
-A side effect for cutout mode: the picture-in-picture box is 10% of the frame area,
-so it grows from 607 px wide at 1080p to 810 px at 1440p — closer to the streamer
-clip's own 1280x720, which is what makes the person look sharper.
-
-When subtitles are burned in, that pass is a second-generation encode on top of the
-browser's output, so it runs `-preset medium -crf 18` rather than the faster,
-softer defaults it used before.
+- **Primary path — server-side FFmpeg (`POST /api/gemini/compose-mix` & Autopilot):** Renders a single-pass H.264/AAC MP4 at 1920×1080 (`16:9`) or 1080×1920 (`9:16`) (`lib/compose.js`), burning subtitles onto the finished frame in the same encode so there is zero second-generation loss. Streamer commentary is leveled with `dynaudnorm` and automatically ducks gameplay audio (`sidechaincompress`) while speaking.
+- **Local fallback (no `GCS_BUCKET_NAME` configured) — browser Canvas/`MediaRecorder`:** Follows the gameplay's own resolution between a 1080p floor and a 1440p ceiling (leaving margin inside a 33 ms CPU frame budget), scaling bitrate at 0.25 bits per pixel per frame (~15.5 Mbps at 1080p, ~27.6 Mbps at 1440p). When subtitles are burned in on this fallback path, the second-pass FFmpeg encode uses `-preset medium -crf 18`.
 
 | | Rendering | Persisted by |
 |---|---|---|
@@ -915,7 +905,7 @@ Both exist, for different jobs, and the split is not arbitrary:
 | Need | Mechanism | Why |
 |---|---|---|
 | Play a stored render in a `<video>` | Signed URL (`/api/media/export-url`) | Supports range requests, so the browser can seek and stream without downloading the whole file |
-| Restore a clip so it can be re-exported | Streaming proxy (`/api/media/object`) → `blob:` URL | The bucket has no CORS configuration, so a cross-origin `fetch()` of a signed URL is blocked and `<video crossOrigin="anonymous">` refuses to load at all. A restored project would be watchable but impossible to stitch or to chain from a last frame |
+| Restore a clip so it can be re-exported | Streaming proxy (`/api/media/object`) → `blob:` URL | Avoids cross-origin `fetch()` / `<video crossOrigin="anonymous">` failures regardless of bucket CORS settings, so restored clips are always playable, stitchable, and safe for last-frame canvas extraction |
 | Show an avatar thumbnail | Streaming proxy → `blob:` URL | Same-origin, and `<img>` needs no range requests |
 
 ### Model name display
@@ -1120,9 +1110,10 @@ Run the test suite (no extra dependencies — Node's built-in runner):
 npm test
 ```
 
-The compositor tests render synthetic footage and then sample the output pixels,
-so they verify that things land where the geometry says rather than merely that
-the code ran. ffmpeg must be on `PATH`.
+The compositor tests render synthetic footage and then sample the output pixels
+(and audio RMS levels for sidechain ducking), so they verify that things land
+where the geometry says rather than merely that the code ran. FFmpeg (5–8) must
+be on `PATH`.
 
 ### Container
 
@@ -1167,16 +1158,16 @@ utils/
   subtitles.ts             Shot list → SRT
 
 lib/
-  compose.js               Server-side ffmpeg compositor, green-screen keying, RGBA transparent detection & #00FF00 flattening
+  compose.js               Server-side FFmpeg compositor, supersampled soft-matte keying, 3-point green-screen QC, broadcast audio mix, RGBA transparent detection & #00FF00 flattening
   subtitles.js             Burned-in caption layout: width-based size, 1-2 lines, clear of the streamer
   prompts.js               Shared script, avatar, mood-frame, and video prompt builders, tone rules & action sanitization
-  qc.js                    Deterministic FFmpeg audio QC + Gemini 4 multimodal QC scoring & retry guidance
+  qc.js                    Deterministic FFmpeg audio & 3-point green-screen QC + Gemini 4 multimodal QC scoring & retry guidance
   studio.js                Pure Studio parity helpers (VideoJob serialization, extend eligibility, QC state & compose validation)
   security.js              Video download URI allowlist & Veo payload extraction
   autopilot.js             Upload validation, Veo budget, bucket scoping, shot duration planning & two-sided dialogue budget gate
   autopilot-job.js         Job state machine (pure; approval gate, leases, mood frames, recordings)
 
-test/                      node:test suites; run with `npm test`
+test/                      9 node:test suites (236 tests); run with `npm test`
 
 deploy.sh                  Interactive deployment / configuration / prerequisite checks  (~1600 lines)
 Dockerfile                 node:20-slim + FFmpeg + Liberation fonts (subtitle metrics)

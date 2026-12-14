@@ -85,22 +85,47 @@ test('buildClipVideoPrompt preserves outdoor phone setting from avatarPrompt eve
     assert.match(p, /never repeat any word or phrase/i);
 });
 
-test('buildAvatarPrompt adds chroma-key green screen and stronger retry emphasis', () => {
+test('buildAvatarPrompt adds chroma-key green screen and stronger retry emphasis for legacy models', () => {
     const first = buildAvatarPrompt({
         userPrompt: 'A gamer wearing headphones',
         gamingDevice: 'PC',
         removeBackground: true,
+        transparentNative: false,
         retryAttempt: 0,
     });
     const retry = buildAvatarPrompt({
         userPrompt: 'A gamer wearing headphones',
         gamingDevice: 'PC',
         removeBackground: true,
+        transparentNative: false,
         retryAttempt: 1,
     });
     assert.match(first, /#00FF00/);
     assert.doesNotMatch(first, /RETRY EMPHASIS/);
     assert.match(retry, /RETRY EMPHASIS/);
+});
+
+test('buildAvatarPrompt uses native transparent cutout rules when transparentNative is enabled (Nano Banana 3)', () => {
+    const first = buildAvatarPrompt({
+        userPrompt: 'A woman in an orange sweater holding a smartphone',
+        gamingDevice: 'Mobile (Vertical)',
+        removeBackground: true,
+        transparentNative: true,
+        retryAttempt: 0,
+    });
+    const retry = buildAvatarPrompt({
+        userPrompt: 'A woman in an orange sweater holding a smartphone',
+        gamingDevice: 'Mobile (Vertical)',
+        removeBackground: true,
+        transparentNative: true,
+        retryAttempt: 1,
+    });
+    assert.match(first, /NATIVE TRANSPARENT CUTOUT/i);
+    assert.match(first, /alpha = 0/i);
+    assert.doesNotMatch(first, /#00FF00/);
+    assert.match(first, /bright green/i, 'still warns against green clothing for downstream video compositing');
+    assert.doesNotMatch(first, /RETRY EMPHASIS/);
+    assert.match(retry, /RETRY EMPHASIS.*transparent background/i);
 });
 
 // ── action sanitizer ─────────────────────────────────────────────────────────
@@ -278,10 +303,46 @@ test('buildMoodStartFramePrompt preserves identity/scene/green-screen and enforc
         userPrompt: 'A gamer at desk',
         gamingDevice: 'PC',
         removeBackground: true,
+        transparentNative: false,
         retryAttempt: 1,
     });
     assert.match(green, /#00FF00/);
     assert.match(green, /RETRY EMPHASIS/);
+
+    const transparent = buildMoodStartFramePrompt({
+        userPrompt: 'A woman holding a phone',
+        gamingDevice: 'Mobile (Vertical)',
+        removeBackground: true,
+        transparentNative: true,
+        retryAttempt: 0,
+    });
+    assert.match(transparent, /100% transparent background/i);
+    assert.match(transparent, /ZERO smiling/i);
+    assert.doesNotMatch(transparent, /#00FF00/);
+});
+
+test('buildClipVideoPrompt locks flat #00FF00 chroma-key backdrop when removeBackground is enabled', () => {
+    const seg = {
+        duration: 8,
+        sceneMood: 'cozy_warm',
+        vocalTone: 'warm and conversational',
+        facialExpression: 'attentive natural expression',
+        prompt: 'Nods warmly toward camera.',
+        dialogue: 'Try this relaxing harbor puzzle game today.',
+    };
+    const cutout = buildClipVideoPrompt({
+        segment: seg,
+        gamingDevice: 'Mobile (Vertical)',
+        removeBackground: true,
+    });
+    const normal = buildClipVideoPrompt({
+        segment: seg,
+        gamingDevice: 'Mobile (Vertical)',
+        removeBackground: false,
+    });
+    assert.match(cutout, /Chroma-key background lock/i);
+    assert.match(cutout, /#00FF00/);
+    assert.doesNotMatch(normal, /Chroma-key background lock/i);
 });
 
 test('buildClipVideoPrompt switches opening instruction cleanly for Omni 1.2 video extend', () => {

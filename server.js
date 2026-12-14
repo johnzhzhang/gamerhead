@@ -92,6 +92,10 @@ import {
     concatClipsSafely,
     sliceVideoTail,
     measureGreenScreenImage,
+    hasPngAlpha,
+    measureTransparentImage,
+    flattenTransparentToGreenScreen,
+    prepareCutoutStartFrame,
     computeLayout,
 } from './lib/compose.js';
 import { buildSubtitleAss } from './lib/subtitles.js';
@@ -1406,6 +1410,98 @@ const extractGeneratedImagePart = (response) => {
 };
 
 /**
+ * Call Nano Banana 3 directly on the Vertex AI global REST endpoint when native
+ * RGBA transparency (`imageConfig.background = "TRANSPARENT"`) is requested.
+ *
+ * `@google/genai@1.33.0` strips unknown fields inside `imageConfig` (including
+ * `background`) before sending the payload, so native transparent PNG cutouts
+ * bypass the SDK serializer via the official Vertex AI global REST endpoint.
+ */
+const callNanoBanana3GenerateContent = async ({ modelId, parts, aspectRatio, transparent = false }) => {
+    if (!GCP_PROJECT_ID) {
+        throw new Error('GCP_PROJECT_ID / GOOGLE_CLOUD_PROJECT environment variable is not set.');
+    }
+    const token = await getAccessToken();
+    const url = `https://aiplatform.googleapis.com/v1beta1/projects/${GCP_PROJECT_ID}`
+        + `/locations/global/publishers/google/models/${encodeURIComponent(modelId)}:generateContent`;
+    const body = {
+        contents: [{ role: 'user', parts }],
+        generationConfig: {
+            responseModalities: ['IMAGE', 'TEXT'],
+            thinkingConfig: { thinkingLevel: 'MEDIUM', includeThoughts: false },
+            imageConfig: {
+                aspectRatio: aspectRatio || '16:9',
+                imageSize: '1K',
+                ...(transparent ? { background: 'TRANSPARENT' } : {}),
+            },
+        },
+        safetySettings: SAFETY_SETTINGS_BLOCK_NONE,
+    };
+    const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+            'Authorization': `Bearer ${token}`,
+            'Content-Type': 'application/json; charset=utf-8',
+        },
+        body: JSON.stringify(body),
+    });
+    const text = await resp.text();
+    if (!resp.ok) {
+        throw new Error(`Vertex AI image generateContent ${resp.status}: ${text.slice(0, 600)}`);
+    }
+    try {
+        return JSON.parse(text);
+    } catch {
+        throw new Error(`Vertex AI image generateContent returned non-JSON: ${text.slice(0, 300)}`);
+    }
+};
+
+/**
+ * Generate an avatar or mood start-frame image, using Nano Banana 3's native
+ * `TRANSPARENT` background mode when cutout is enabled on NB3 and falling back
+ * to the standard `@google/genai` SDK call otherwise.
+ */
+const generateCutoutAwareImage = async ({
+    ai,
+    modelId,
+    parts,
+    aspectRatio,
+    attempt = 1,
+    transparent = false,
+}) => {
+    if (transparent && isNanoBanana3(modelId)) {
+        return callNanoBanana3GenerateContent({ modelId, parts, aspectRatio, transparent: true });
+    }
+    return ai.models.generateContent({
+        model: modelId,
+        contents: [{ role: 'user', parts }],
+        config: avatarModelConfig({ modelId, aspectRatio, attempt }),
+    });
+};
+
+/**
+ * Verify that a cutout-mode image actually has a usable background to key out:
+ * - On Nano Banana 3 (`expectTransparent: true`), checks for >= 20% transparent
+ *   alpha pixels (with a defensive fallback check for chroma-key green).
+ * - On legacy image models, checks for >= 20% chroma-key green pixels.
+ */
+const validateCutoutImage = async (buffer, { expectTransparent = false } = {}) => {
+    if (expectTransparent) {
+        const alphaCheck = await measureTransparentImage(buffer);
+        if (alphaCheck.isTransparent) {
+            return { ok: true, fraction: alphaCheck.fraction, mode: 'transparent' };
+        }
+        const greenCheck = await measureGreenScreenImage(buffer);
+        if (greenCheck.isGreenScreen) {
+            return { ok: true, fraction: greenCheck.fraction, mode: 'green-screen' };
+        }
+        return { ok: false, fraction: alphaCheck.fraction, mode: 'transparent' };
+    }
+    const greenCheck = await measureGreenScreenImage(buffer);
+    return { ok: greenCheck.isGreenScreen, fraction: greenCheck.fraction, mode: 'green-screen' };
+};
+
+/**
  * Shared two-sided speech budget gate (used by both Interactive Studio and
  * Autopilot). Checks word + syllable + CJK density per shot and runs up to 2
  * fast LOW-thinking rewrite passes on ONLY violating shots so clips neither
@@ -1660,14 +1756,17 @@ apiRouter.post('/gemini/generate-avatar', async (req, res) => {
         const ai = getVertexAIGlobalClient();   // Image model requires global endpoint
         const resolvedModel = model || AVATAR_IMAGE_MODEL;
         const effectiveRemoveBg = Boolean(avatarSpec?.removeBackground ?? removeBackground);
-        console.log(`[Gemini] Avatar model: ${resolvedModel} (global endpoint, unified=${Boolean(avatarSpec)})`);
+        const useNativeTransparent = effectiveRemoveBg && isNanoBanana3(resolvedModel);
+        console.log(
+            `[Gemini] Avatar model: ${resolvedModel} (global endpoint, unified=${Boolean(avatarSpec)}, `
+            + `cutout=${effectiveRemoveBg}, transparentNative=${useNativeTransparent})`
+        );
 
-        // Background removal needs a real green screen. The model does not honour
-        // the instruction every time, and an avatar with an actual background would
-        // be punched full of holes by the key — so the image is measured here and
-        // re-rolled before it is stored or shown.
+        // Background removal needs either a genuine transparent RGBA cutout
+        // (Nano Banana 3 native `background: "TRANSPARENT"`) or a clean green
+        // screen on legacy image models — verified before storing or returning.
         let chosen = null;
-        let chosenGreenCheck = null;
+        let chosenCutoutCheck = null;
         let bestFallback = null;
         const attempts = effectiveRemoveBg ? 1 + GREENSCREEN_RETRIES : 1;
         for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -1683,12 +1782,15 @@ apiRouter.post('/gemini/generate-avatar', async (req, res) => {
                     userPrompt: combinedDesc || String(prompt || ''),
                     gamingDevice: avatarSpec.gamingDevice || '',
                     removeBackground: effectiveRemoveBg,
+                    transparentNative: useNativeTransparent,
                     hasReference: Boolean(avatarSpec.hasReference || referenceImageData),
                     retryAttempt: attempt - 1,
                 });
             } else {
                 const retryEmphasis = effectiveRemoveBg && attempt > 1
-                    ? '\n\nRETRY EMPHASIS: Fill 100% of the background behind the person with flat, solid, evenly lit chroma-key green (#00FF00). Remove all furniture, walls, lighting gradients, and shadows.'
+                    ? (useNativeTransparent
+                        ? '\n\nRETRY EMPHASIS: Render ONLY the person cleanly isolated on a 100% transparent background (alpha = 0). Remove all room details, walls, furniture, solid backdrops, and shadows.'
+                        : '\n\nRETRY EMPHASIS: Fill 100% of the background behind the person with flat, solid, evenly lit chroma-key green (#00FF00). Remove all furniture, walls, lighting gradients, and shadows.')
                     : '';
                 attemptPrompt = `${prompt}${retryEmphasis}`;
             }
@@ -1698,10 +1800,13 @@ apiRouter.post('/gemini/generate-avatar', async (req, res) => {
                 parts.push({ inlineData: { mimeType: referenceImageMime || 'image/png', data: referenceImageData } });
             }
 
-            const response = await ai.models.generateContent({
-                model: resolvedModel,
-                contents: [{ role: 'user', parts }],
-                config: avatarModelConfig({ modelId: resolvedModel, aspectRatio, attempt }),
+            const response = await generateCutoutAwareImage({
+                ai,
+                modelId: resolvedModel,
+                parts,
+                aspectRatio,
+                attempt,
+                transparent: useNativeTransparent,
             });
 
             const part = extractGeneratedImagePart(response);
@@ -1709,50 +1814,60 @@ apiRouter.post('/gemini/generate-avatar', async (req, res) => {
 
             if (!effectiveRemoveBg) { chosen = part; break; }
 
-            let greenCheck = null;
+            let cutoutCheck = null;
             try {
-                greenCheck = await measureGreenScreenImage(Buffer.from(part.inlineData.data, 'base64'));
+                cutoutCheck = await validateCutoutImage(
+                    Buffer.from(part.inlineData.data, 'base64'),
+                    { expectTransparent: useNativeTransparent }
+                );
             } catch (err) {
-                console.warn('[Avatar] green-screen check failed:', err.message);
-                greenCheck = null;
+                console.warn('[Avatar] cutout verification failed:', err.message);
+                cutoutCheck = null;
             }
-            if (!greenCheck || greenCheck.isGreenScreen) {
+            if (!cutoutCheck || cutoutCheck.ok) {
                 chosen = part;
-                chosenGreenCheck = greenCheck;
+                chosenCutoutCheck = cutoutCheck;
+                if (cutoutCheck) {
+                    console.log(
+                        `[Avatar] cutout verified (${cutoutCheck.mode}, `
+                        + `${(cutoutCheck.fraction * 100).toFixed(1)}% background) on attempt ${attempt}/${attempts}`
+                    );
+                }
                 break;
             }
             console.warn(
                 `[Avatar] attempt ${attempt}/${attempts}: only `
-                + `${(greenCheck.fraction * 100).toFixed(1)}% green, re-rolling`
+                + `${(cutoutCheck.fraction * 100).toFixed(1)}% ${cutoutCheck.mode === 'transparent' ? 'transparent' : 'green'}, re-rolling`
             );
-            // Track the candidate with the highest green-screen fraction so the
-            // fallback image and its greenScreen status always stay paired.
-            if (!bestFallback || greenCheck.fraction > (bestFallback.greenCheck?.fraction ?? -1)) {
-                bestFallback = { part, greenCheck };
+            // Track the candidate with the highest background fraction so the
+            // fallback image and its cutout status always stay paired.
+            if (!bestFallback || cutoutCheck.fraction > (bestFallback.cutoutCheck?.fraction ?? -1)) {
+                bestFallback = { part, cutoutCheck };
             }
         }
 
         if (!chosen && bestFallback) {
             chosen = bestFallback.part;
-            chosenGreenCheck = bestFallback.greenCheck;
+            chosenCutoutCheck = bestFallback.cutoutCheck;
         }
 
         if (chosen) {
-            const imageData = `data:${chosen.inlineData.mimeType};base64,${chosen.inlineData.data}`;
+            const outMime = chosen.inlineData.mimeType || (useNativeTransparent ? 'image/png' : 'image/jpeg');
+            const imageData = `data:${outMime};base64,${chosen.inlineData.data}`;
             // Persist it: a generated avatar cannot be reproduced, and without a
             // durable copy a restored project has no streamer and the Studio tab
             // stays locked.
             const gcsUri = await uploadImageToBucket({
                 base64: chosen.inlineData.data,
-                mimeType: chosen.inlineData.mimeType,
+                mimeType: outMime,
                 label: 'avatar',
             });
             return res.json({
                 imageData,
                 gcsUri,
                 ...(effectiveRemoveBg ? {
-                    greenScreen: chosenGreenCheck
-                        ? { ok: chosenGreenCheck.isGreenScreen, fraction: chosenGreenCheck.fraction }
+                    greenScreen: chosenCutoutCheck
+                        ? { ok: chosenCutoutCheck.ok, fraction: chosenCutoutCheck.fraction, mode: chosenCutoutCheck.mode }
                         : null,
                 } : {}),
             });
@@ -1793,6 +1908,7 @@ apiRouter.post('/gemini/mood-start-frame', async (req, res) => {
         const ai = getVertexAIGlobalClient();
         const ratio = aspectRatio === '9:16' ? '9:16' : '16:9';
         const effectiveRemoveBg = Boolean(removeBackground);
+        const useNativeTransparent = effectiveRemoveBg && isNanoBanana3(AVATAR_IMAGE_MODEL);
         const attempts = effectiveRemoveBg ? 1 + GREENSCREEN_RETRIES : 1;
         let chosen = null;
         let bestFallback = null;
@@ -1802,42 +1918,46 @@ apiRouter.post('/gemini/mood-start-frame', async (req, res) => {
                 userPrompt: String(avatarPrompt || ''),
                 gamingDevice: String(gamingDevice || ''),
                 removeBackground: effectiveRemoveBg,
+                transparentNative: useNativeTransparent,
                 retryAttempt: attempt - 1,
             });
-            const response = await ai.models.generateContent({
-                model: AVATAR_IMAGE_MODEL,
-                contents: [{
-                    role: 'user',
-                    parts: [
-                        { text: promptText },
-                        { inlineData: { mimeType, data: base64 } },
-                    ],
-                }],
-                config: avatarModelConfig({ modelId: AVATAR_IMAGE_MODEL, aspectRatio: ratio, attempt }),
+            const response = await generateCutoutAwareImage({
+                ai,
+                modelId: AVATAR_IMAGE_MODEL,
+                parts: [
+                    { text: promptText },
+                    { inlineData: { mimeType, data: base64 } },
+                ],
+                aspectRatio: ratio,
+                attempt,
+                transparent: useNativeTransparent,
             });
             const part = extractGeneratedImagePart(response);
             if (!part) continue;
             if (!effectiveRemoveBg) { chosen = part; break; }
 
-            let greenCheck = null;
+            let cutoutCheck = null;
             try {
-                greenCheck = await measureGreenScreenImage(Buffer.from(part.inlineData.data, 'base64'));
+                cutoutCheck = await validateCutoutImage(
+                    Buffer.from(part.inlineData.data, 'base64'),
+                    { expectTransparent: useNativeTransparent }
+                );
             } catch (err) {
-                console.warn('[Studio] mood start frame green-screen check failed:', err.message);
+                console.warn('[Studio] mood start frame cutout check failed:', err.message);
             }
-            if (!greenCheck || greenCheck.isGreenScreen) {
+            if (!cutoutCheck || cutoutCheck.ok) {
                 chosen = part;
                 break;
             }
-            if (!bestFallback || greenCheck.fraction > (bestFallback.greenCheck?.fraction ?? -1)) {
-                bestFallback = { part, greenCheck };
+            if (!bestFallback || cutoutCheck.fraction > (bestFallback.cutoutCheck?.fraction ?? -1)) {
+                bestFallback = { part, cutoutCheck };
             }
         }
 
         if (!chosen && bestFallback) chosen = bestFallback.part;
         if (!chosen) return res.status(500).json({ error: 'Mood start frame generation returned no image' });
 
-        const outMime = chosen.inlineData.mimeType || 'image/jpeg';
+        const outMime = chosen.inlineData.mimeType || (useNativeTransparent ? 'image/png' : 'image/jpeg');
         const imageData = `data:${outMime};base64,${chosen.inlineData.data}`;
         const gcsUri = await uploadImageToBucket({
             base64: chosen.inlineData.data,
@@ -2012,23 +2132,30 @@ const buildStudioPromptForContext = (ctx, { softened = false, isExtension = ctx.
             gamingDevice: ctx.gamingDevice || '',
             avatarPrompt: ctx.avatarPrompt || '',
             toneMode: ctx.toneMode || 'auto',
+            removeBackground: Boolean(ctx.removeBackground),
             softened: Boolean(softened),
             isExtension: Boolean(isExtension),
             qcFeedback: Array.isArray(ctx.qcFeedback) ? ctx.qcFeedback : [],
         });
     }
+    if (ctx.removeBackground && ctx.prompt && !/#00FF00|chroma-key/i.test(ctx.prompt)) {
+        return `${ctx.prompt}\nPreserve the exact flat, uniform pure chroma-key green (#00FF00) background from the start frame with zero background scenery, gradients, or shadows.`;
+    }
     return ctx.prompt;
 };
 
-/** Download a gs:// object and return its base64 (for Veo's inline image input). */
-const gcsObjectToBase64 = async (gcsUri) => {
+/** Download a gs:// object as a raw Buffer. */
+const gcsObjectToBuffer = async (gcsUri) => {
     const withoutScheme = gcsUri.slice(5);
     const slashIdx = withoutScheme.indexOf('/');
     const bucketName = withoutScheme.slice(0, slashIdx);
     const objectName = withoutScheme.slice(slashIdx + 1);
     const [buf] = await getStorage().bucket(bucketName).file(objectName).download();
-    return buf.toString('base64');
+    return buf;
 };
+
+/** Download a gs:// object and return its base64 (for Veo's inline image input). */
+const gcsObjectToBase64 = async (gcsUri) => (await gcsObjectToBuffer(gcsUri)).toString('base64');
 
 /**
  * Start a video generation and persist its context for retry. Walks the Omni
@@ -2297,7 +2424,7 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
     const {
         prompt, imageBase64, aspectRatio, durationSeconds, model, resolution,
         segment, gamingDevice, avatarPrompt, toneMode, dialoguePacing,
-        isFinalShot, prevClipGcsUri, enableExtend, enableQc,
+        isFinalShot, prevClipGcsUri, enableExtend, enableQc, removeBackground,
     } = req.body;
     if ((!prompt && !segment) || !imageBase64) {
         return res.status(400).json({ error: 'imageBase64 and either prompt or segment are required' });
@@ -2306,11 +2433,27 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
     const modelId = model || VIDEO_MODEL_DEFAULT;
     const ratio = aspectRatio === '9:16' ? '9:16' : '16:9';
     // Callers may send either raw base64 or a full data: URL (JPEG or PNG).
-    // Preserve the actual MIME type (Nano Banana 3 defaults to image/jpeg) and
-    // strip the data URL prefix once here so Veo and GCS receive clean bytes.
+    // Preserve the actual MIME type (Nano Banana 3 defaults to image/jpeg, or
+    // image/png for native transparent cutouts) and strip the prefix once here.
     const parsedImage = parseDataUrlImage(imageBase64);
-    const rawImageBase64 = parsedImage.base64;
-    const imageMimeType = parsedImage.mimeType;
+    let rawImageBase64 = parsedImage.base64;
+    let imageMimeType = parsedImage.mimeType;
+    let flattenedCutout = false;
+    try {
+        const prep = await prepareCutoutStartFrame(Buffer.from(rawImageBase64, 'base64'));
+        if (prep.flattened) {
+            rawImageBase64 = prep.buffer.toString('base64');
+            imageMimeType = 'image/png';
+            flattenedCutout = true;
+            console.log(
+                `[Studio] flattened transparent cutout start frame `
+                + `(${(prep.transparentFraction * 100).toFixed(1)}% alpha) onto #00FF00`
+            );
+        }
+    } catch (flatErr) {
+        console.warn('[Studio] cutout start-frame flatten skipped:', flatErr.message);
+    }
+    const effectiveRemoveBg = Boolean(removeBackground || flattenedCutout);
 
     const normalizedSegment = (segment && typeof segment === 'object') ? {
         id: Number(segment.id) || 1,
@@ -2384,6 +2527,7 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
                 avatarPrompt: String(avatarPrompt || ''),
                 toneMode: resolvedToneMode,
                 dialoguePacing: resolvedPacing,
+                removeBackground: effectiveRemoveBg,
                 originalDialogue: normalizedSegment?.dialogue || '',
                 segment: normalizedSegment,
                 qcFeedback: [],
@@ -2419,9 +2563,12 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
                 gamingDevice: String(gamingDevice || ''),
                 avatarPrompt: String(avatarPrompt || ''),
                 toneMode: resolvedToneMode,
+                removeBackground: effectiveRemoveBg,
                 isExtension: false,
             })
-            : prompt;
+            : (effectiveRemoveBg && prompt && !/#00FF00|chroma-key/i.test(prompt)
+                ? `${prompt}\nPreserve the exact flat, uniform pure chroma-key green (#00FF00) background from the start frame with zero background scenery, gradients, or shadows.`
+                : prompt);
 
         const veoOperation = await startVeoOperation({
             modelId,
@@ -2457,6 +2604,7 @@ apiRouter.post('/gemini/generate-video', async (req, res) => {
                 avatarPrompt: String(avatarPrompt || ''),
                 toneMode: resolvedToneMode,
                 dialoguePacing: resolvedPacing,
+                removeBackground: effectiveRemoveBg,
                 originalDialogue: normalizedSegment?.dialogue || '',
                 segment: normalizedSegment,
                 qcFeedback: [],
@@ -3457,9 +3605,10 @@ const generateAvatarImage = async ({
     }
 
     const ai = getVertexAIGlobalClient();
-    // Same green-screen gate the interactive path applies: an avatar with a real
-    // background would be punched full of holes by the key, and in a batch that
-    // mistake is multiplied across every variant.
+    const useNativeTransparent = Boolean(removeBackground) && isNanoBanana3(AVATAR_IMAGE_MODEL);
+    // Same cutout verification gate the interactive path applies: on Nano Banana 3
+    // we request native transparent RGBA PNGs; on legacy models we verify a clean
+    // green screen before multiplying the avatar across a whole batch.
     const attempts = removeBackground ? 1 + GREENSCREEN_RETRIES : 1;
     let bestFallback = null;
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
@@ -3468,13 +3617,15 @@ const generateAvatarImage = async ({
             userPrompt: prompt,
             gamingDevice,
             removeBackground,
+            transparentNative: useNativeTransparent,
             hasReference: Boolean(referenceBase64),
             retryAttempt: attempt - 1,
         });
         if (attempt === 1) {
             console.log(
                 `[Autopilot] avatar gen model=${AVATAR_IMAGE_MODEL} ratio=${aspectRatio || '16:9'} `
-                + `device=${gamingDevice}→${effectiveDevice} cutout=${removeBackground} ref=${Boolean(referenceBase64)} `
+                + `device=${gamingDevice}→${effectiveDevice} cutout=${removeBackground} `
+                + `transparentNative=${useNativeTransparent} ref=${Boolean(referenceBase64)} `
                 + `prompt=${JSON.stringify(String(prompt || '').slice(0, 120))}`
             );
         }
@@ -3483,27 +3634,44 @@ const generateAvatarImage = async ({
             parts.push({ inlineData: { mimeType: imageMimeFromUri(referenceGcsUri), data: referenceBase64 } });
         }
 
-        const response = await ai.models.generateContent({
-            model: AVATAR_IMAGE_MODEL,
-            contents: [{ role: 'user', parts }],
-            config: avatarModelConfig({ modelId: AVATAR_IMAGE_MODEL, aspectRatio, attempt }),
+        const response = await generateCutoutAwareImage({
+            ai,
+            modelId: AVATAR_IMAGE_MODEL,
+            parts,
+            aspectRatio,
+            attempt,
+            transparent: useNativeTransparent,
         });
 
         const part = extractGeneratedImagePart(response);
         if (!part) continue;
-        const out = { imageData: part.inlineData.data, mimeType: part.inlineData.mimeType };
+        const out = {
+            imageData: part.inlineData.data,
+            mimeType: part.inlineData.mimeType || (useNativeTransparent ? 'image/png' : 'image/jpeg'),
+        };
         if (!removeBackground) return out;
 
         let check = null;
         try {
-            check = await measureGreenScreenImage(Buffer.from(part.inlineData.data, 'base64'));
+            check = await validateCutoutImage(
+                Buffer.from(part.inlineData.data, 'base64'),
+                { expectTransparent: useNativeTransparent }
+            );
         } catch (err) {
-            console.warn('[Autopilot] green-screen check failed:', err.message);
+            console.warn('[Autopilot] cutout check failed:', err.message);
         }
-        if (!check || check.isGreenScreen) return { ...out, greenScreen: check };
+        if (!check || check.ok) {
+            if (check) {
+                console.log(
+                    `[Autopilot] avatar cutout verified (${check.mode}, `
+                    + `${(check.fraction * 100).toFixed(1)}% background) on attempt ${attempt}/${attempts}`
+                );
+            }
+            return { ...out, greenScreen: check };
+        }
         console.warn(
             `[Autopilot] avatar attempt ${attempt}/${attempts}: only `
-            + `${(check.fraction * 100).toFixed(1)}% green, re-rolling`
+            + `${(check.fraction * 100).toFixed(1)}% ${check.mode === 'transparent' ? 'transparent' : 'green'}, re-rolling`
         );
         if (!bestFallback || check.fraction > (bestFallback.greenScreen?.fraction ?? -1)) {
             bestFallback = { ...out, greenScreen: check };
@@ -3979,6 +4147,7 @@ const generateMoodStartFrame = async (job, moodKey) => {
     const base64 = await gcsObjectToBase64(baseAvatarUri);
     const ratio = avatarRatioFor(job.spec);
     const removeBackground = Boolean(job.spec.removeBackground);
+    const useNativeTransparent = removeBackground && isNanoBanana3(AVATAR_IMAGE_MODEL);
     const ai = getVertexAIGlobalClient();
     const attempts = removeBackground ? 1 + GREENSCREEN_RETRIES : 1;
     let bestFallback = null;
@@ -3988,22 +4157,26 @@ const generateMoodStartFrame = async (job, moodKey) => {
             userPrompt: job.spec.avatarPrompt,
             gamingDevice: job.spec.gamingDevice,
             removeBackground,
+            transparentNative: useNativeTransparent,
             retryAttempt: attempt - 1,
         });
-        const response = await ai.models.generateContent({
-            model: AVATAR_IMAGE_MODEL,
-            contents: [{
-                role: 'user',
-                parts: [
-                    { text: promptText },
-                    { inlineData: { mimeType: imageMimeFromUri(baseAvatarUri), data: base64 } },
-                ],
-            }],
-            config: avatarModelConfig({ modelId: AVATAR_IMAGE_MODEL, aspectRatio: ratio, attempt }),
+        const response = await generateCutoutAwareImage({
+            ai,
+            modelId: AVATAR_IMAGE_MODEL,
+            parts: [
+                { text: promptText },
+                { inlineData: { mimeType: imageMimeFromUri(baseAvatarUri), data: base64 } },
+            ],
+            aspectRatio: ratio,
+            attempt,
+            transparent: useNativeTransparent,
         });
         const part = extractGeneratedImagePart(response);
         if (!part) continue;
-        const out = { imageData: part.inlineData.data, mimeType: part.inlineData.mimeType || 'image/jpeg' };
+        const out = {
+            imageData: part.inlineData.data,
+            mimeType: part.inlineData.mimeType || (useNativeTransparent ? 'image/png' : 'image/jpeg'),
+        };
         if (!removeBackground) {
             const gcsUri = await uploadImageToBucket({
                 base64: out.imageData,
@@ -4015,11 +4188,14 @@ const generateMoodStartFrame = async (job, moodKey) => {
         }
         let check = null;
         try {
-            check = await measureGreenScreenImage(Buffer.from(out.imageData, 'base64'));
+            check = await validateCutoutImage(
+                Buffer.from(out.imageData, 'base64'),
+                { expectTransparent: useNativeTransparent }
+            );
         } catch (err) {
-            console.warn('[Autopilot] mood frame green-screen check failed:', err.message);
+            console.warn('[Autopilot] mood frame cutout check failed:', err.message);
         }
-        if (!check || check.isGreenScreen) {
+        if (!check || check.ok) {
             return uploadImageToBucket({
                 base64: out.imageData,
                 mimeType: out.mimeType,
@@ -4043,6 +4219,54 @@ const generateMoodStartFrame = async (job, moodKey) => {
 };
 
 /**
+ * Cache of transparent PNG start frames flattened onto pure #00FF00 for video
+ * generation (keyed by source GCS URI, storing the in-flight Promise so
+ * parallel Autopilot workers share one download + flatten + upload).
+ */
+const flattenedStartFrameCache = new Map();
+const ensureVideoStartFrameUri = async (frameUri, { jobId } = {}) => {
+    if (!frameUri || imageMimeFromUri(frameUri) !== 'image/png') {
+        return { uri: frameUri, flattened: false };
+    }
+    const existing = flattenedStartFrameCache.get(frameUri);
+    if (existing) return existing;
+
+    const promise = (async () => {
+        const buf = await gcsObjectToBuffer(frameUri);
+        const prep = await prepareCutoutStartFrame(buf);
+        if (!prep.flattened) {
+            return { uri: frameUri, flattened: false };
+        }
+        const flatUri = await uploadImageToBucket({
+            base64: prep.buffer.toString('base64'),
+            mimeType: 'image/png',
+            label: 'startframe-green',
+            prefix: jobId ? `autopilot/${jobId}` : 'frames',
+        });
+        if (!flatUri) {
+            throw new Error('Failed to store flattened #00FF00 start frame');
+        }
+        console.log(
+            `[Autopilot] ${jobId || 'job'} flattened transparent start frame `
+            + `(${(prep.transparentFraction * 100).toFixed(1)}% alpha) onto #00FF00 → ${flatUri}`
+        );
+        return { uri: flatUri, flattened: true };
+    })();
+
+    if (flattenedStartFrameCache.size > 200) {
+        const oldestKey = flattenedStartFrameCache.keys().next().value;
+        if (oldestKey) flattenedStartFrameCache.delete(oldestKey);
+    }
+    flattenedStartFrameCache.set(frameUri, promise);
+    try {
+        return await promise;
+    } catch (err) {
+        flattenedStartFrameCache.delete(frameUri);
+        throw err;
+    }
+};
+
+/**
  * Render a single video take:
  *  - When `prevClipUri` is supplied (v1.8 seamless continuity, <=10s Omni 1.2),
  *    extends natively from the previous clip and slices out the new tail so
@@ -4059,6 +4283,7 @@ const renderSingleClipTake = async ({
     prevClipUri = null,
     ratio,
     secs,
+    removeBackground = Boolean(job.spec.removeBackground),
     qcFeedback = [],
 }) => {
     const canExtend = Boolean(prevClipUri)
@@ -4074,6 +4299,7 @@ const renderSingleClipTake = async ({
                 gamingDevice: job.spec.gamingDevice,
                 avatarPrompt: job.spec.avatarPrompt,
                 toneMode: job.spec.toneMode,
+                removeBackground,
                 softened: extAttempt > 1,
                 isExtension: true,
                 qcFeedback,
@@ -4118,6 +4344,7 @@ const renderSingleClipTake = async ({
             gamingDevice: job.spec.gamingDevice,
             avatarPrompt: job.spec.avatarPrompt,
             toneMode: job.spec.toneMode,
+            removeBackground,
             softened: attempt > 1,
             qcFeedback,
         });
@@ -4166,6 +4393,7 @@ const renderSingleClipTake = async ({
             gamingDevice: job.spec.gamingDevice,
             avatarPrompt: job.spec.avatarPrompt,
             toneMode: job.spec.toneMode,
+            removeBackground,
             softened: true,
             qcFeedback,
         });
@@ -4195,8 +4423,23 @@ const renderSingleClipTake = async ({
 const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
     const variant = job.variants.find((v) => v.idx === variantIdx);
     const segment = variant.scriptSegments[clipIdx];
-    const frameUri = startFrameUriForClip(job, variantIdx, clipIdx);
-    if (!frameUri) throw new Error('No approved avatar for this variant');
+    const rawFrameUri = startFrameUriForClip(job, variantIdx, clipIdx);
+    if (!rawFrameUri) throw new Error('No approved avatar for this variant');
+
+    // Transparent RGBA PNG cutouts (from Nano Banana 3 or user upload) are
+    // flattened onto exact #00FF00 right before video generation so Omni 1.2 /
+    // Veo preserve a zero-spill chroma-key backdrop while the stored avatar stays
+    // a clean transparent cutout.
+    let frameUri = rawFrameUri;
+    let frameFlattened = false;
+    try {
+        const prepared = await ensureVideoStartFrameUri(rawFrameUri, { jobId: job.id });
+        frameUri = prepared.uri;
+        frameFlattened = prepared.flattened;
+    } catch (flatErr) {
+        console.warn(`[Autopilot] ${job.id} start-frame flatten skipped:`, flatErr.message);
+    }
+    const effectiveRemoveBg = Boolean(job.spec.removeBackground || frameFlattened);
 
     const ratio = job.spec.layoutType === 'stacked'
         ? (job.spec.targetRatio === '9:16' ? '16:9' : '9:16')
@@ -4229,6 +4472,7 @@ const produceAutopilotClip = async (job, variantIdx, clipIdx) => {
                 prevClipUri,
                 ratio,
                 secs,
+                removeBackground: effectiveRemoveBg,
                 qcFeedback,
             });
         } catch (err) {

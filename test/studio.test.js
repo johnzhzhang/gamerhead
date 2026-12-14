@@ -151,6 +151,7 @@ test('VideoJob context serializes large fields unindexed and hydrates legacy ent
         avatarPrompt: 'Outdoor plaza holding phone',
         toneMode: 'empathetic',
         dialoguePacing: 'Normal',
+        removeBackground: true,
         originalDialogue: 'Original long spoken line',
         segment: { id: 2, duration: 9, sceneMood: 'dramatic_sad', prompt: 'Worried look', dialogue: 'Trimmed spoken line' },
         qcFeedback: ['Avoid cutoff'],
@@ -164,6 +165,7 @@ test('VideoJob context serializes large fields unindexed and hydrates legacy ent
 
     const hydrated = hydrateVideoJobContext(serialized);
     assert.equal(hydrated.isExtension, true);
+    assert.equal(hydrated.removeBackground, true);
     assert.equal(hydrated.prevClipGcsUri, 'gs://b/videos/prev.mp4');
     assert.equal(hydrated.segment.sceneMood, 'dramatic_sad');
     assert.deepEqual(hydrated.initialFailedIssues, ['speech_cutoff']);
@@ -178,6 +180,7 @@ test('VideoJob context serializes large fields unindexed and hydrates legacy ent
         blockRetries: 1,
     });
     assert.equal(legacy.isExtension, false);
+    assert.equal(legacy.removeBackground, false);
     assert.equal(legacy.enableQc, false);
     assert.equal(legacy.segment, null);
     assert.deepEqual(legacy.candidates, []);

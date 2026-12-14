@@ -178,16 +178,23 @@ export const constructAvatarPrompt = (config: AvatarConfig): string => {
         ? `- Expression: Match the expression described in Appearance naturally.`
         : `- Expression: Natural, attentive, emotionally neutral and engaged (relaxed closed mouth — NOT an exaggerated wide grin), so the streamer can animate authentically into either serious/empathetic or upbeat scenes.`;
 
-    // Background removal has no alpha route: the image model returns RGB PNG even
-    // when transparency is requested, and the video models output yuv420p. So the
-    // streamer is generated on a flat green field and keyed out at composite time.
-    // Anything green on the subject would be punched through, hence the explicit ban.
+    // Nano Banana 3 supports native RGBA transparent PNGs (`background: "TRANSPARENT"`),
+    // which are flattened onto exact #00FF00 right before video generation. Legacy
+    // image models still generate directly on flat chroma-key green (#00FF00).
+    const useNativeTransparent = Boolean(config.removeBackground)
+        && /nano-banana-3/i.test(config.model || 'gemini-nano-banana-3');
     const backgroundBlock = config.removeBackground
-        ? `- Setting: NONE. The entire background must be one perfectly flat, uniform pure
+        ? (useNativeTransparent
+            ? `- Setting: NONE. Render ONLY the person cleanly isolated on a 100% transparent
+  background (alpha = 0). Zero background scenery, room, walls, furniture, floor,
+  or cast shadows behind the subject.
+- CRITICAL: do NOT dress the subject in bright green, neon green, lime, or teal
+  clothing or accessories (downstream video compositing uses a chroma-key pass).`
+            : `- Setting: NONE. The entire background must be one perfectly flat, uniform pure
   chroma-key green (#00FF00). No gradient, no vignette, no lighting falloff, no
   shadows cast onto the background, no props, no floor or wall lines.
 - CRITICAL: do NOT use any green, teal or lime colour on the subject — not on skin,
-  hair, clothing, headphones or accessories. Green on the subject will be cut away.`
+  hair, clothing, headphones or accessories. Green on the subject will be cut away.`)
         : `- Setting: ${config.setting} (Background must be out of focus/depth of field).`;
 
     const wantsMobile = /\b(phone|smartphone|mobile\s*phone|iphone)\b|手机/i.test(`${config.appearance || ''} ${config.setting || ''}`);

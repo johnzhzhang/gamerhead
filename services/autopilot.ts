@@ -100,6 +100,7 @@ export interface AutopilotJobView {
   layoutType: string | null;
   targetRatio: string | null;
   toneMode?: ToneMode;
+  removeBackground?: boolean;
   seamlessContinuity?: boolean;
   moodStartFrame?: boolean;
   awaitingApproval: boolean;

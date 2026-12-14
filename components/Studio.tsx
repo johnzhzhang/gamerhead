@@ -347,7 +347,7 @@ const Studio: React.FC<StudioProps> = ({
                     setStatus('Matching serious start frame...');
                     try {
                         const moodFrame = await generateMoodStartFrame({
-                            avatarGcsUri,
+                            avatarGcsUri: avatarImageGcsUri,
                             avatarBase64: avatarImage,
                             avatarPrompt: avatarPromptText,
                             gamingDevice,
@@ -387,6 +387,7 @@ const Studio: React.FC<StudioProps> = ({
             avatarPrompt: avatarPromptText,
             toneMode,
             dialoguePacing: dialoguePacking,
+            removeBackground: Boolean(avatarConfig.removeBackground),
             isFinalShot: index === segments.length - 1,
             prevClipGcsUri: useExtend ? prevSegment?.videoGcsUri : undefined,
             enableExtend: useExtend,

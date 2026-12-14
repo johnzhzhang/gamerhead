@@ -7,6 +7,17 @@ import { generateStreamerAvatar } from '../services/gemini';
 import { fetchObjectAsDataUrl, saveImage } from '../services/projects';
 import GcsImage from './GcsImage';
 
+const TRANSPARENT_CHECKERBOARD_STYLE: React.CSSProperties = {
+  backgroundColor: '#1b1d21',
+  backgroundImage:
+    'linear-gradient(45deg, #2b2f36 25%, transparent 25%), '
+    + 'linear-gradient(-45deg, #2b2f36 25%, transparent 25%), '
+    + 'linear-gradient(45deg, transparent 75%, #2b2f36 75%), '
+    + 'linear-gradient(-45deg, transparent 75%, #2b2f36 75%)',
+  backgroundSize: '20px 20px',
+  backgroundPosition: '0 0, 0 10px, 10px -10px, -10px 0px',
+};
+
 const checkImageRatio = (
   base64Str: string,
   targetRatioStr: '16:9' | '9:16',
@@ -147,11 +158,11 @@ const AvatarGenerator: React.FC<AvatarGeneratorProps> = ({
     try {
       const { imageData, gcsUri, greenScreen } = await generateStreamerAvatar({ ...config, gamingDevice });
       setGeneratedImage(imageData);
-      // The model does not always honour the green-screen instruction. Say so
-      // rather than letting the user discover a half-keyed streamer in the export.
+      // Warn if the cutout background did not verify cleanly after re-rolls.
       if (config.removeBackground && greenScreen && !greenScreen.ok) {
+        const bgKind = greenScreen.mode === 'transparent' ? 'transparent background' : 'green screen';
         setNotice(
-          'This image did not come back with a clean green screen, so the cutout may '
+          `This image did not come back with a clean ${bgKind}, so the cutout may `
           + 'leave edges behind. Try generating again, or simplify the appearance description.'
         );
       }
@@ -352,11 +363,11 @@ const AvatarGenerator: React.FC<AvatarGeneratorProps> = ({
               <span>
                 <span className="block text-sm font-bold text-gray-300">Remove the streamer's background</span>
                 <span className="block text-xs text-gray-500 mt-1">
-                  The streamer is generated on a green screen and keyed out, so they sit
-                  directly on your gameplay with no webcam frame. Picture-in-picture only.
+                  Generates a native transparent cutout (Nano Banana 3) with zero green spill,
+                  so the streamer sits directly on your gameplay with no webcam frame. Picture-in-picture only.
                 </span>
                 <span className="block text-xs text-gray-500 mt-1">
-                  Avoid green clothing or hair — anything green gets cut away.
+                  Avoid bright green clothing or hair — downstream video compositing keys out green.
                 </span>
               </span>
             </label>
@@ -471,6 +482,7 @@ const AvatarGenerator: React.FC<AvatarGeneratorProps> = ({
               <img
                 src={generatedImage}
                 alt="Generated Streamer Avatar"
+                style={config.removeBackground ? TRANSPARENT_CHECKERBOARD_STYLE : undefined}
                 className="max-h-full max-w-full object-contain rounded-xl shadow-float"
               />
             </div>

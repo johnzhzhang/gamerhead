@@ -220,10 +220,10 @@ export interface AvatarResult {
   gcsUri?: string;
   /**
    * Only present when background removal was requested. `ok: false` means the
-   * model would not produce a usable green screen even after re-rolls, so the key
-   * will be imperfect — worth telling the user rather than hiding.
+   * model did not return a clean transparent cutout (Nano Banana 3) or usable
+   * green screen (legacy models) even after re-rolls — worth warning the user.
    */
-  greenScreen?: { ok: boolean; fraction: number } | null;
+  greenScreen?: { ok: boolean; fraction: number; mode?: 'transparent' | 'green-screen' } | null;
 }
 
 export const generateStreamerAvatar = async (config: AvatarConfig): Promise<AvatarResult> => {
@@ -338,6 +338,7 @@ export interface StudioClipOptions {
   avatarPrompt?: string;
   toneMode?: ToneMode;
   dialoguePacing?: DialoguePacking;
+  removeBackground?: boolean;
   isFinalShot?: boolean;
   prevClipGcsUri?: string;
   enableExtend?: boolean;
@@ -387,6 +388,7 @@ export const generateVeoClip = async (
         avatarPrompt: options?.avatarPrompt || '',
         toneMode: options?.toneMode || 'auto',
         dialoguePacing: options?.dialoguePacing || 'Normal',
+        removeBackground: Boolean(options?.removeBackground),
         isFinalShot: Boolean(options?.isFinalShot),
         prevClipGcsUri: options?.prevClipGcsUri || undefined,
         enableExtend: Boolean(options?.enableExtend),

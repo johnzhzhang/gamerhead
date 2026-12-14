@@ -965,7 +965,7 @@ const Autopilot: React.FC = () => {
                   Remove the streamer's background
                   <span className="block text-[11px] text-gray-500">
                     {cutoutAvailable
-                      ? 'The streamer sits directly on your gameplay with no webcam frame. Avoid green clothing — anything green gets cut away.'
+                      ? 'Generates a native transparent cutout (Nano Banana 3) so the streamer sits directly on your gameplay with no webcam frame. Avoid bright green clothing.'
                       : 'Only available with the picture-in-picture layout.'}
                   </span>
                 </span>
@@ -1107,7 +1107,19 @@ const Autopilot: React.FC = () => {
         <Section step="2" title="Confirm your streamer"
                  hint="This is the one step that needs you. The same streamer appears in every video, and regenerating never returns the same person — so it is settled before anything is spent.">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            <div className="bg-gray-900 rounded-xl border border-gray-700 overflow-hidden flex items-center justify-center min-h-[240px]">
+            <div
+              className="bg-gray-900 rounded-xl border border-gray-700 overflow-hidden flex items-center justify-center min-h-[240px]"
+              style={job.removeBackground ? {
+                backgroundColor: '#1b1d21',
+                backgroundImage:
+                  'linear-gradient(45deg, #2b2f36 25%, transparent 25%), '
+                  + 'linear-gradient(-45deg, #2b2f36 25%, transparent 25%), '
+                  + 'linear-gradient(45deg, transparent 75%, #2b2f36 75%), '
+                  + 'linear-gradient(-45deg, transparent 75%, #2b2f36 75%)',
+                backgroundSize: '20px 20px',
+                backgroundPosition: '0 0, 0 10px, 10px -10px, -10px 0px',
+              } : undefined}
+            >
               {candidateUrl
                 ? <img src={candidateUrl} alt="Generated streamer" className="w-full h-auto" />
                 : <p className="text-sm text-gray-500 p-6 text-center">

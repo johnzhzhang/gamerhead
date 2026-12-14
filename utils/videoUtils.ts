@@ -448,11 +448,10 @@ export const compositePipVideo = async (
   let overlayX = 0, overlayY = 0, overlayWidth = 0, overlayHeight = 0;
   
   if (layout === 'classic-pip') {
-      // Framed PiP uses 10% of the canvas area with 2% padding; cutout mode uses
-      // 15% area (~45% is transparent) and sits flush on the bottom edge so a
-      // waist-up streamer rises naturally from the bottom without floating.
+      // 10% Area; cutout mode sits flush on the bottom edge for bottom placements
+      // so a waist-up streamer rises naturally from the bottom without floating.
       const totalArea = width * height;
-      const targetArea = totalArea * (removeBackground ? 0.15 : 0.1);
+      const targetArea = totalArea * 0.1;
       const overlayAspectRatio = overlayVideo.videoWidth / overlayVideo.videoHeight;
       
       overlayWidth = Math.sqrt(targetArea * overlayAspectRatio);

@@ -260,7 +260,7 @@ test('buildFilterGraph uses supersampled soft-matte keying with anti-aliased edg
     assert.ok(blendedEdgePixels >= 20, `expected smooth anti-aliased edge transition pixels along curve, got ${blendedEdgePixels}`);
 });
 
-test('computeLayout sits bottom cutout flush to bottom edge at 15% area while leaving framed PiP untouched', () => {
+test('computeLayout sits bottom cutout flush to bottom edge while keeping original 10% area', () => {
     const base = {
         layout: 'classic-pip',
         targetRatio: '9:16',
@@ -279,8 +279,8 @@ test('computeLayout sits bottom cutout flush to bottom edge at 15% area while le
     const cutoutArea = cutoutBottom.streamer.w * cutoutBottom.streamer.h;
 
     assert.ok(Math.abs(framedArea / canvasArea - constants.PIP_AREA_FRACTION) < 0.002);
-    assert.ok(Math.abs(cutoutArea / canvasArea - constants.PIP_CUTOUT_AREA_FRACTION) < 0.002);
-    assert.ok(cutoutArea > framedArea * 1.45, 'cutout box should be larger than framed box');
+    assert.ok(Math.abs(cutoutArea / canvasArea - constants.PIP_AREA_FRACTION) < 0.002);
+    assert.ok(Math.abs(cutoutArea - framedArea) < 0.01, 'cutout keeps original 10% canvas area');
 
     // Bottom cutout placements sit flush to bottom edge (zero floating gap)
     assert.ok(Math.abs(cutoutBottom.streamer.y + cutoutBottom.streamer.h - 1920) < 0.01);

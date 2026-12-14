@@ -549,7 +549,7 @@ If a render falls below threshold it is automatically re-rolled (`GREENSCREEN_RE
 
 | Layout | Background removal |
 |---|---|
-| `classic-pip` | Available. The rounded corners, white stroke and drop shadow are dropped — a keyed person inside a webcam frame defeats the point. Uses 15% box area (since ~45% is transparent) and sits flush on the bottom edge for `bottom-left` / `bottom-right` so the streamer rises naturally from the bottom of the frame |
+| `classic-pip` | Available. The rounded corners, white stroke and drop shadow are dropped — a keyed person inside a webcam frame defeats the point. Keeps the standard 10% box area and sits flush on the bottom edge for `bottom-left` / `bottom-right` so the streamer rises naturally from the bottom of the frame |
 | `stacked` | Not offered: the streamer fills its whole slot, so keying would leave a hole |
 | `streamer-only` | Not offered: there is no gameplay to sit on |
 

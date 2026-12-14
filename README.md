@@ -570,33 +570,8 @@ When the streamer clip ends before the gameplay, its last frame is held — in b
 - Roughly 9 px of soft edge, an unavoidable consequence of `yuv420p` chroma
   subsampling. Invisible at picture-in-picture size; it would show on a
   full-height overlay.
-- **The transition band needs two different treatments.** Between the green field
-  and the subject sits a band the ratio test cannot classify. Its bright end is
-  desaturated green (ratio 1.12-1.5) and its dark end is a neutral contour the
-  model draws around the subject; they are the same artifact, and motion blur
-  widens it, which is why it shows worst on a fast-moving elbow. On one measured
-  frame the band held 1733 greenish and 39 dark pixels inside the picture-in-picture
-  box, and the greenish count tripled over the clip as the subject moved.
-
-  The green end is removed by a despill pass — whatever green is left on a kept
-  pixel is spill from the field, so the green channel is pulled down to the other
-  two. That took the greenish residue from 1733 pixels to 0 at negligible cost.
-
-  The dark end has no colour signature, so it is removed spatially by
-  `CUTOUT_EDGE_CHOKE` passes of erosion (default 3), taking it from 39 pixels to
-  13. In the browser each pass only clears pixels that look like the band — weakly
-  green, or dark — so bright skin and clothing edges survive: conditional erosion
-  costs 0.2% of the subject where eroding everything costs 7.5% for the same
-  artifact removal. ffmpeg has no conditional erosion and expressing one with `geq`
-  measured 477 ms per frame, seven minutes per video, so the server erodes
-  unconditionally; despill does the heavy lifting on both paths, and the residual
-  difference is a slightly firmer trim on Autopilot output.
-- **This one is hard to measure automatically.** With a dark-haired subject the
-  silhouette is legitimately dark, so "dark pixel next to the gameplay" counts the
-  subject as well as the artifact — a metric that misled the implementation
-  repeatedly. Counting *greenish* residue is reliable; counting dark residue is not,
-  and confirming the dark end on real footage needs eyes.
-- Hair detail is approximate, as with any chroma key.
+- **Supersampled soft-matte keying.** Instead of a hard binary 0/255 key and square `erosion` at picture-in-picture size (which creates jagged staircase edges on hair and shoulders), the compositor computes a continuous scale-invariant soft alpha matte at native 720p (capped at 2× PiP for 4K sources), applies full-resolution green `despill` plus an isotropic Gaussian matte feather/choke (`CUTOUT_EDGE_CHOKE`, default `3`; `0` keeps pure anti-alias feathering with zero inward shrink), and downscales RGBA to the PiP box with Lanczos filtering for 2× supersampled anti-aliasing.
+- Hair detail is naturally feathered, though ultra-fine stray hairs remain bounded by `yuv420p` video chroma subsampling.
 
 ## Autopilot: batch production
 

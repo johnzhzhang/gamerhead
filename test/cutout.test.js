@@ -10,6 +10,8 @@ import {
     measureGreenScreenImage,
     flattenTransparentToGreenScreen,
     prepareCutoutStartFrame,
+    computeLayout,
+    buildFilterGraph,
 } from '../lib/compose.js';
 
 const execFileAsync = promisify(execFile);
@@ -177,4 +179,76 @@ test('prepareCutoutStartFrame flattens transparent cutouts and passes opaque ass
     assert.equal(opaqueRes.flattened, false);
     assert.equal(opaqueRes.transparentFraction, 0);
     assert.strictEqual(opaqueRes.buffer, opaqueRgba);
+});
+
+test('buildFilterGraph uses supersampled soft-matte keying with anti-aliased edges (no hard binary staircase)', async () => {
+    const geo = computeLayout({
+        layout: 'classic-pip',
+        targetRatio: '9:16',
+        pipPlacement: 'bottom-left',
+        gameplayWidth: 1080,
+        gameplayHeight: 1920,
+        streamerWidth: 720,
+        streamerHeight: 1280,
+    });
+    const { graph } = buildFilterGraph({
+        geo,
+        duration: 1.0,
+        gameplayHasAudio: false,
+        streamerHasAudio: false,
+        volumes: { gameplay: 0.3, streamer: 1.2 },
+        keyed: true,
+    });
+
+    assert.match(graph, /extractplanes=r\+g\+b/, 'uses native C plane extraction for scale-invariant soft matte');
+    assert.match(graph, /gblur=sigma=/, 'applies isotropic Gaussian feathering instead of square erosion');
+    assert.match(graph, /despill=type=green/, 'applies full-res despill before downscaling');
+    assert.match(graph, /alphamerge,scale=\d+:\d+:flags=lanczos/, 'downscales RGBA via Lanczos after keying for 2x supersampling');
+    assert.doesNotMatch(graph, /\berosion\b/, 'must not use blocky square erosion at PiP size');
+
+    // Pixel verification: render a diagonal warm orange circle on pure #00FF00 over a solid blue gameplay
+    // frame through the exact buildFilterGraph string and verify:
+    //   1. Background corner inside PiP box is cleanly keyed (blue gameplay shows through)
+    //   2. Circle interior survives untouched (warm orange)
+    //   3. Curved boundary produces smooth intermediate anti-aliased transition pixels (not 1-bit staircase)
+    const { stdout: rawRgb } = await execFileAsync('ffmpeg', [
+        '-v', 'error',
+        '-f', 'lavfi', '-i', 'color=c=0x0000FF:s=1080x1920:r=30:d=1',
+        '-f', 'lavfi', '-i',
+        'color=c=0x00FF00:s=720x1280:r=30:d=1,format=rgb24,'
+        + "geq=r='if(lt(hypot(X-360,Y-640),220),200,0)':g='if(lt(hypot(X-360,Y-640),220),120,255)':b='if(lt(hypot(X-360,Y-640),220),80,0)'",
+        '-filter_complex', graph,
+        '-map', '[vout]',
+        '-frames:v', '1',
+        '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1',
+    ], { encoding: 'buffer', maxBuffer: 20 * 1024 * 1024 });
+
+    const px = (x, y) => {
+        const off = (Math.round(y) * 1080 + Math.round(x)) * 3;
+        return [rawRgb[off], rawRgb[off + 1], rawRgb[off + 2]];
+    };
+    const box = geo.streamer;
+    // Top-left corner inside PiP box (pure #00FF00 in source) → blue gameplay
+    const corner = px(box.x + 8, box.y + 8);
+    assert.ok(corner[2] > 220 && corner[0] < 20 && corner[1] < 20, `expected blue gameplay at corner, got ${corner}`);
+
+    // Center of circle → warm orange (200, 120, 80)
+    const center = px(box.x + box.w / 2, box.y + box.h / 2);
+    assert.ok(center[0] > 180 && center[1] > 100 && center[1] < 140 && center[2] < 100, `expected orange center, got ${center}`);
+
+    // Scan across 30 rows along the curved arc of the circle: must see smooth anti-aliased
+    // intermediate blended pixels between orange (r~200,b~80) and blue (r~0,b~255), with ZERO green fringe.
+    let blendedEdgePixels = 0;
+    let greenFringePixels = 0;
+    const startY = Math.round(box.y + box.h * 0.36);
+    for (let dy = 0; dy < 30; dy += 1) {
+        const scanY = startY + dy;
+        for (let x = Math.round(box.x); x < Math.round(box.x + box.w); x += 1) {
+            const [r, g, b] = px(x, scanY);
+            if (g > 1.35 * Math.max(r, b) && g > 40) greenFringePixels += 1;
+            if (r > 20 && r < 180 && b > 95 && b < 240) blendedEdgePixels += 1;
+        }
+    }
+    assert.equal(greenFringePixels, 0, 'edge must have zero green fringe pixels');
+    assert.ok(blendedEdgePixels >= 20, `expected smooth anti-aliased edge transition pixels along curve, got ${blendedEdgePixels}`);
 });

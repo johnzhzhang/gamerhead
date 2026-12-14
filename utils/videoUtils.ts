@@ -807,57 +807,42 @@ export const compositePipVideo = async (
                          const r = d[i];
                          const g = d[i + 1];
                          const b = d[i + 2];
-                         if (g > 1.5 * Math.max(r, b) && g > 28) {
-                             d[i + 3] = 0;
-                             continue;
-                         }
-                         // Despill, the same operation ffmpeg's despill filter performs
-                         // on the server. Whatever green is left on a kept pixel is
-                         // spill from the field, so pull it down to the other channels.
-                         // This alone took the greenish residue in the PiP box from 121
-                         // pixels to 0, far cheaper than eroding until it disappears.
                          const lead = Math.max(r, b);
+                         if (g > 28) {
+                             const denom = Math.max(0.38 * lead, 22);
+                             const soft = Math.round((255 * (1.45 * lead - g)) / denom);
+                             d[i + 3] = soft <= 0 ? 0 : (soft >= 255 ? 255 : soft);
+                         }
+                         // Despill: pull excess green down to max(r, b) so semi-transparent
+                         // edge pixels blend cleanly onto dark or bright backgrounds.
                          if (g > lead) d[i + 1] = lead;
                      }
-                     // Choke the transition band.
-                     //
-                     // Between the green field and the subject the model leaves a
-                     // band that the ratio test cannot classify: its bright end is
-                     // desaturated green (ratio 1.12-1.5) and its dark end is the
-                     // neutral contour the model draws. They are the same artifact,
-                     // and motion blur widens it — which is why it shows worst on a
-                     // fast-moving elbow. Measured on a real frame, the band held
-                     // 1733 greenish and 39 dark pixels inside the PiP box.
-                     //
-                     // Erosion removes it, but eroding everything also trims bright
-                     // skin and clothing. So each pass only clears a pixel that
-                     // looks like the band — weakly green, or dark — and touches an
-                     // already-cleared pixel. Same artifact removal, a third of the
-                     // damage: at 5 passes, conditional leaves 79 greenish / 5 dark
-                     // for 2.8% of the subject, unconditional leaves 79 / 12 for
-                     // 12.4%.
+                     // Smooth 3x3 Gaussian alpha feather + subtle inward choke (matching
+                     // lib/compose.js) to eliminate 1-bit staircase aliasing on hair/clothing.
                      const n = kw * kh;
                      if (!keyAlpha || keyAlpha.length !== n) keyAlpha = new Uint8Array(n);
-                     for (let pass = 0; pass < CUTOUT_EDGE_CHOKE; pass += 1) {
-                         for (let p = 0; p < n; p += 1) keyAlpha[p] = d[p * 4 + 3];
-                         for (let y = 0; y < kh; y += 1) {
-                             const row = y * kw;
-                             for (let x = 0; x < kw; x += 1) {
-                                 const p = row + x;
-                                 if (!keyAlpha[p]) continue;
-                                 const touchesCleared =
-                                     (x > 0 && !keyAlpha[p - 1]) || (x < kw - 1 && !keyAlpha[p + 1])
-                                     || (y > 0 && !keyAlpha[p - kw]) || (y < kh - 1 && !keyAlpha[p + kw]);
-                                 if (!touchesCleared) continue;
-                                 const i = p * 4;
-                                 const r = d[i];
-                                 const g = d[i + 1];
-                                 const b = d[i + 2];
-                                 const weaklyGreen = g >= r && g >= b && g > 1.12 * Math.max(r, b);
-                                 const dark = r < 70 && g < 70 && b < 70;
-                                 if (!weaklyGreen && !dark) continue;
-                                 d[i + 3] = 0;
-                             }
+                     for (let p = 0; p < n; p += 1) keyAlpha[p] = d[p * 4 + 3];
+                     for (let y = 1; y < kh - 1; y += 1) {
+                         const row = y * kw;
+                         for (let x = 1; x < kw - 1; x += 1) {
+                             const p = row + x;
+                             const a = keyAlpha[p];
+                             // Fast skip interior fully opaque / exterior fully transparent pixels
+                             const up = keyAlpha[p - kw];
+                             const dn = keyAlpha[p + kw];
+                             const lt = keyAlpha[p - 1];
+                             const rt = keyAlpha[p + 1];
+                             if (a === 255 && up === 255 && dn === 255 && lt === 255 && rt === 255) continue;
+                             if (a === 0 && up === 0 && dn === 0 && lt === 0 && rt === 0) continue;
+                             const blurred = (
+                                 keyAlpha[p - kw - 1] + 2 * up + keyAlpha[p - kw + 1]
+                                 + 2 * lt + 4 * a + 2 * rt
+                                 + keyAlpha[p + kw - 1] + 2 * dn + keyAlpha[p + kw + 1]
+                             ) / 16;
+                             const choked = CUTOUT_EDGE_CHOKE > 0
+                                 ? Math.round((blurred - 70) * 1.75)
+                                 : Math.round(blurred);
+                             d[p * 4 + 3] = choked <= 0 ? 0 : (choked >= 255 ? 255 : choked);
                          }
                      }
                      keyCtx.putImageData(frame, 0, 0);

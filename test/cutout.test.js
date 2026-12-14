@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -7,11 +10,15 @@ import {
     hasPngAlpha,
     transparentFractionOf,
     measureTransparentImage,
+    measureGreenScreen,
+    measureClipGreenScreen,
     measureGreenScreenImage,
     flattenTransparentToGreenScreen,
     prepareCutoutStartFrame,
     computeLayout,
     buildFilterGraph,
+    composeVideo,
+    constants,
 } from '../lib/compose.js';
 
 const execFileAsync = promisify(execFile);
@@ -251,4 +258,151 @@ test('buildFilterGraph uses supersampled soft-matte keying with anti-aliased edg
     }
     assert.equal(greenFringePixels, 0, 'edge must have zero green fringe pixels');
     assert.ok(blendedEdgePixels >= 20, `expected smooth anti-aliased edge transition pixels along curve, got ${blendedEdgePixels}`);
+});
+
+test('computeLayout sits bottom cutout flush to bottom edge at 15% area while leaving framed PiP untouched', () => {
+    const base = {
+        layout: 'classic-pip',
+        targetRatio: '9:16',
+        gameplayWidth: 1080,
+        gameplayHeight: 1920,
+        streamerWidth: 720,
+        streamerHeight: 1280,
+    };
+    const framed = computeLayout({ ...base, pipPlacement: 'bottom-left', removeBackground: false });
+    const cutoutBottom = computeLayout({ ...base, pipPlacement: 'bottom-left', removeBackground: true });
+    const cutoutBottomRight = computeLayout({ ...base, pipPlacement: 'bottom-right', removeBackground: true });
+    const cutoutTop = computeLayout({ ...base, pipPlacement: 'top-left', removeBackground: true });
+
+    const canvasArea = 1080 * 1920;
+    const framedArea = framed.streamer.w * framed.streamer.h;
+    const cutoutArea = cutoutBottom.streamer.w * cutoutBottom.streamer.h;
+
+    assert.ok(Math.abs(framedArea / canvasArea - constants.PIP_AREA_FRACTION) < 0.002);
+    assert.ok(Math.abs(cutoutArea / canvasArea - constants.PIP_CUTOUT_AREA_FRACTION) < 0.002);
+    assert.ok(cutoutArea > framedArea * 1.45, 'cutout box should be larger than framed box');
+
+    // Bottom cutout placements sit flush to bottom edge (zero floating gap)
+    assert.ok(Math.abs(cutoutBottom.streamer.y + cutoutBottom.streamer.h - 1920) < 0.01);
+    assert.ok(Math.abs(cutoutBottomRight.streamer.y + cutoutBottomRight.streamer.h - 1920) < 0.01);
+    assert.equal(cutoutBottom.streamer.rounded, false);
+
+    // Framed PiP still keeps its 2% bottom padding and rounded corners
+    assert.ok(framed.streamer.y + framed.streamer.h < 1920 - 15);
+    assert.equal(framed.streamer.rounded, true);
+
+    // Top cutout placement keeps top padding
+    assert.ok(cutoutTop.streamer.y > 15);
+});
+
+test('measureClipGreenScreen catches mid/tail green-screen drift that a single 0.5s probe misses', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gh-cutout-qc-'));
+    try {
+        const goodPath = path.join(tmpDir, 'good.mp4');
+        const driftPath = path.join(tmpDir, 'drift.mp4');
+
+        // Consistent 3s green screen
+        await execFileAsync('ffmpeg', [
+            '-y', '-v', 'error',
+            '-f', 'lavfi', '-i', 'color=c=0x00FF00:s=320x180:r=24:d=3',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', goodPath,
+        ]);
+        // Drifting 3s clip: first 1.2s pure green, last 1.8s solid orange room
+        await execFileAsync('ffmpeg', [
+            '-y', '-v', 'error',
+            '-f', 'lavfi', '-i', 'color=c=0x00FF00:s=320x180:r=24:d=1.2',
+            '-f', 'lavfi', '-i', 'color=c=0xCC6633:s=320x180:r=24:d=1.8',
+            '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0[v]',
+            '-map', '[v]', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', driftPath,
+        ]);
+
+        const good = await measureClipGreenScreen(goodPath, { duration: 3 });
+        assert.equal(good.checked, true);
+        assert.equal(good.isGreenScreen, true);
+        assert.equal(good.fractions.length, 3);
+        assert.ok(good.minFraction > 0.95);
+
+        // Single 0.5s probe would falsely pass the drifting clip
+        const singleProbe = await measureGreenScreen(driftPath, { at: 0.5 });
+        assert.equal(singleProbe.isGreenScreen, true);
+
+        // Multi-point clip probe catches the drift cleanly
+        const multiProbe = await measureClipGreenScreen(driftPath, { duration: 3 });
+        assert.equal(multiProbe.checked, true);
+        assert.equal(multiProbe.isGreenScreen, false);
+        assert.ok(multiProbe.minFraction < 0.05);
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
+});
+
+test('composeVideo applies dynaudnorm voice leveling and sidechain audio ducking over gameplay', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gh-duck-'));
+    try {
+        const gpPath = path.join(tmpDir, 'gp.mp4');
+        const stPath = path.join(tmpDir, 'st.mp4');
+        const outPath = path.join(tmpDir, 'mixed.mp4');
+
+        // 4s continuous gameplay audio (220Hz sine)
+        await execFileAsync('ffmpeg', [
+            '-y', '-v', 'error',
+            '-f', 'lavfi', '-i', 'color=c=blue:s=640x360:r=30:d=4',
+            '-f', 'lavfi', '-i', 'sine=frequency=220:sample_rate=44100:duration=4',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-shortest', gpPath,
+        ]);
+        // 2s streamer speech (660Hz sine) followed by 2s gameplay tail (silent streamer)
+        await execFileAsync('ffmpeg', [
+            '-y', '-v', 'error',
+            '-f', 'lavfi', '-i', 'color=c=red:s=640x360:r=30:d=2',
+            '-f', 'lavfi', '-i', 'sine=frequency=660:sample_rate=48000:duration=2',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-shortest', stPath,
+        ]);
+
+        // Verify filtergraph emits both dynaudnorm and sidechaincompress with finite atrim
+        const geo = computeLayout({
+            layout: 'classic-pip', targetRatio: '16:9', pipPlacement: 'bottom-left',
+            gameplayWidth: 640, gameplayHeight: 360, streamerWidth: 640, streamerHeight: 360,
+        });
+        const { graph } = buildFilterGraph({
+            geo, duration: 4, gameplayHasAudio: true, streamerHasAudio: true,
+            volumes: { gameplay: 0.8, streamer: 1.0 },
+        });
+        assert.match(graph, /dynaudnorm=/);
+        assert.match(graph, /sidechaincompress=/);
+        assert.match(graph, /atrim=0:4\.000/);
+
+        // Run real composeVideo (also verifies inline -filter_complex works without -filter_complex_script)
+        const res = await composeVideo({
+            gameplayPath: gpPath,
+            streamerPath: stPath,
+            outputPath: outPath,
+            layout: 'classic-pip',
+            targetRatio: '16:9',
+            pipPlacement: 'bottom-left',
+            volumes: { gameplay: 0.8, streamer: 1.0 },
+        });
+        assert.equal(res.hasAudio, true);
+        assert.ok(Math.abs(res.duration - 4) < 0.4);
+
+        // Measure 220Hz gameplay band energy during speech (0.4-1.6s) vs during silent tail (2.8-3.8s):
+        // Sidechain ducking must reduce the 220Hz gameplay band noticeably while streamer speaks.
+        const measureBandDb = async (startSec, durSec) => {
+            const { stderr } = await execFileAsync('ffmpeg', [
+                '-hide_banner', '-ss', String(startSec), '-t', String(durSec), '-i', outPath, '-vn',
+                '-af', 'lowpass=f=350,volumedetect', '-f', 'null', '-',
+            ]);
+            const m = /mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB/.exec(stderr);
+            return m ? Number(m[1]) : -91;
+        };
+        const duringSpeechDb = await measureBandDb(0.4, 1.2);
+        const duringPauseDb = await measureBandDb(2.8, 1.0);
+        assert.ok(
+            duringPauseDb - duringSpeechDb >= 3.0,
+            `expected gameplay 220Hz band to duck >=3 dB during speech (speech=${duringSpeechDb} dB, pause=${duringPauseDb} dB)`,
+        );
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
 });
